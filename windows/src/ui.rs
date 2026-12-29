@@ -526,7 +526,7 @@ impl App {
         }
         match (self.page, id) {
             (Page::Home, 1) => {
-                MessageBoxW(self.hwnd,wide("请在共享端生成六位连接码，另一端在 3 分钟内输入。两端校验码一致后再授权。连接 Mac 时，请关闭“仅使用局域网连接码”。").as_ptr(),wide("连接帮助").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(self.hwnd,wide("请在共享端生成六位连接码，另一端在 3 分钟内输入。两端校验码一致后再授权。").as_ptr(),wide("连接帮助").as_ptr(), MB_OK | MB_ICONINFORMATION);
             }
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {

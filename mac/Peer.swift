@@ -33,7 +33,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }
   var video: RTCVideoTrack? { pc.receivers.compactMap { $0.track as? RTCVideoTrack }.first }
   var closed = false
-  init(host: Bool, mode: Mode, stun: String = ServerSettings.stun) throws {
+  init(host: Bool, mode: Mode, stun: String = "") throws {
     self.host = host
     let config = RTCConfiguration()
     config.sdpSemantics = .unifiedPlan
@@ -41,7 +41,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     config.tcpCandidatePolicy = .disabled
     if !stun.isEmpty {
       guard
-        ServerSettings.validStun(stun)
+        stun.range(of: "^stun:[A-Za-z0-9.-]+(:[0-9]{1,5})?$", options: .regularExpression) != nil
       else { throw LinkError("只接受 STUN 地址") }
       config.iceServers = [RTCIceServer(urlStrings: [stun])]
     }

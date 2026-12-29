@@ -23,12 +23,9 @@ mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
 unzip -p .cache/mac/M159.zip WebRTC.xcframework/LICENSE > "$app/Contents/Resources/WebRTC-LICENSE"
 ditto "target/native/$framework" "$rtc"
 lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
-lipo -create target/aarch64-apple-darwin/release/swiftlink \
-  target/x86_64-apple-darwin/release/swiftlink -output target/release/swiftlink
-for file in "$bin" "$rtc/WebRTC" target/release/swiftlink; do
+for file in "$bin" "$rtc/WebRTC"; do
   lipo "$file" -verify_arch arm64 x86_64
 done
-codesign --force --sign - target/release/swiftlink
 codesign --force --sign - "$rtc"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
