@@ -1,0 +1,17 @@
+# Local builds, downloads and release archives
+/target/
+/windows/target/
+/.cache/
+/dist/
+/archive/
+/SwiftLink*.app/
+/SwiftLink*.zip
+.DS_Store
+__pycache__/
+
+# Worker dependencies and private pairing material
+/cloud/node_modules/
+/cloud/.wrangler/
+/cloud/.dev.vars*
+/cloud/private/
+*.swiftlinkconfig

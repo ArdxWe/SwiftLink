@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 850" width="1360" height="850" role="img" aria-labelledby="title desc">
+<title id="title">SwiftLink 远程控制 · 仅直连架构</title>
+<desc id="desc">双方通过信令服务配对，借助 STUN 探测地址。直连并现场授权后，画面从被控端传给控制端，键鼠反向传递。直连失败就结束，不中继。</desc>
+<defs>
+<style>
+text{font-family:"PingFang SC","Microsoft YaHei",sans-serif;fill:#142e45;font-size:20px}
+.head{font-weight:700;font-size:34px}.title{font-weight:600;font-size:24px}.sub{font-size:18px;fill:#4b637a}.tag{font-size:16px;font-weight:600;letter-spacing:2px}
+.blue{fill:#2859be}.green{fill:#057765}.gold{fill:#965413}
+</style>
+<marker id="g" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#078672"/></marker>
+<marker id="b" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#396bd1"/></marker>
+</defs>
+<rect width="1360" height="850" fill="#f5f8fc" rx="26"/>
+<text x="52" y="63" class="head">SwiftLink　远程控制 · 仅直连</text>
+<text x="1308" y="60" text-anchor="end" class="sub">SwiftUI + Rust　 /　 macOS 原生应用</text>
+<g fill="none" stroke-width="3">
+<path d="M212 326V184H402 M1148 326V184H958" stroke="#396bd1"/>
+</g>
+<g text-anchor="middle">
+<rect x="402" y="108" width="556" height="152" rx="20" fill="#e6efff" stroke="#a4bdec"/>
+<text x="680" y="146" class="tag blue">01　交换连接信息</text>
+<text x="680" y="189" class="title">手动交换或 HTTPS 信令　·　STUN 探测</text>
+<text x="680" y="228" class="sub">配对服务只传加密邀请和应答，不接收屏幕或键鼠</text>
+<text x="212" y="157" class="sub">接收邀请，返回应答</text><text x="1148" y="157" class="sub">生成一次性邀请</text>
+<rect x="46" y="326" width="332" height="304" rx="20" fill="#fff" stroke="#cad8e6"/>
+<rect x="982" y="326" width="332" height="304" rx="20" fill="#fff" stroke="#cad8e6"/>
+<text x="212" y="375" class="title">控制端</text><text x="1148" y="375" class="title">被控端</text>
+<text x="212" y="408" class="sub">你正在使用的电脑</text><text x="1148" y="408" class="sub">远端共享桌面的电脑</text>
+<g fill="#e2f6f0"><rect x="67" y="438" width="290" height="65" rx="12"/><rect x="1003" y="438" width="290" height="65" rx="12"/></g>
+<text x="212" y="478" class="green">VideoToolbox → Metal</text><text x="1148" y="478" class="green">ScreenCaptureKit → H.264</text>
+<g fill="#eaf1ff"><rect x="67" y="535" width="290" height="65" rx="12"/><rect x="1003" y="535" width="290" height="65" rx="12"/></g>
+<text x="212" y="575" class="blue">捕获键鼠操作</text><text x="1148" y="575" class="blue">校验权限 → 系统输入</text>
+<text x="680" y="304" class="sub">ICE 测试直连路径　→　双方核对校验码　→　被控端允许</text>
+<rect x="550" y="333" width="260" height="43" rx="21" fill="#d6f4ea"/>
+<text x="680" y="361" class="tag green">02　授权后点对点直连</text>
+<text x="680" y="446" class="green">桌面画面　·　WebRTC / SRTP</text>
+<path d="M973 470H392" stroke="#078672" stroke-width="4" marker-end="url(#g)"/>
+<text x="680" y="542" class="blue">键鼠指令　·　WebRTC DataChannel</text>
+<path d="M387 567H968" stroke="#396bd1" stroke-width="4" marker-end="url(#b)"/>
+<rect x="402" y="675" width="556" height="126" rx="20" fill="#fff3dc" stroke="#eaca95"/>
+<text x="680" y="711" class="tag gold">03　连接失败</text>
+<text x="680" y="749" class="title">停止连接，不走中继</text>
+<text x="680" y="782" class="sub">检查网络或切换热点，重新生成邀请</text>
+</g></svg>

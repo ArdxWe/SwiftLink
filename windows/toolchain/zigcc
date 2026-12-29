@@ -1,0 +1,12 @@
+#!/bin/bash
+args=()
+for arg in "$@"; do
+ case "$arg" in
+ -lgcc_eh) args+=("-lunwind");;
+ --target=x86_64-pc-windows-gnu|-lgcc|-l:libpthread.a|-Wl,--disable-auto-image-base|-lmsvcrt|-lmingwex|-lmingw32|-nodefaultlibs|-Wl,-Bdynamic|-Wl,-Bstatic|-fno-use-linker-plugin) ;;
+ -lwindows.0.52.0) args+=("$HOME"/.cargo/registry/src/*/windows_x86_64_gnu-0.52.6/lib/libwindows.0.52.0.a);;
+ -lwinapi_kernel32) args+=("-lkernel32");;
+ *) args+=("$arg");;
+ esac
+done
+exec "$ZIG" cc -target x86_64-windows-gnu "${args[@]}"

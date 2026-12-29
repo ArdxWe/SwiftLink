@@ -1,0 +1,203 @@
+import Foundation
+import WebRTC
+
+private final class Messages: NSObject, RTCDataChannelDelegate {
+  var deliver: ((Data, Bool) -> Void)?
+  func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {}
+  func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+    let bytes = buffer.data
+    guard bytes.count <= 256 else { return }
+    let motion = dataChannel.channelId == 2
+    DispatchQueue.main.async { [weak self] in self?.deliver?(bytes, motion) }
+  }
+}
+
+@MainActor final class Peer {
+  static let factory: RTCPeerConnectionFactory = {
+    RTCInitializeSSL()
+    return RTCPeerConnectionFactory(
+      encoderFactory: DesktopEncoder(), decoderFactory: DesktopDecoder())
+  }()
+  let host: Bool
+  private var previousBytes = 0
+  private var sessionBytes = 0
+  let pc: RTCPeerConnection
+  let screen: Screen?
+  let channel: RTCDataChannel
+  let motion: RTCDataChannel
+  private let messages = Messages()
+  private let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+  var onMessage: ((Data, Bool) -> Void)? {
+    get { messages.deliver }
+    set { messages.deliver = newValue }
+  }
+  var video: RTCVideoTrack? { pc.receivers.compactMap { $0.track as? RTCVideoTrack }.first }
+  var closed = false
+  init(host: Bool, mode: Mode, stun: String = ServerSettings.stun) throws {
+    self.host = host
+    let config = RTCConfiguration()
+    config.sdpSemantics = .unifiedPlan
+    config.bundlePolicy = .maxBundle
+    config.tcpCandidatePolicy = .disabled
+    if !stun.isEmpty {
+      guard
+        ServerSettings.validStun(stun)
+      else { throw LinkError("只接受 STUN 地址") }
+      config.iceServers = [RTCIceServer(urlStrings: [stun])]
+    }
+    guard
+      let connection = Self.factory.peerConnection(
+        with: config, constraints: constraints, delegate: nil)
+    else { throw LinkError("无法初始化网络") }
+    pc = connection
+    func make(_ name: String, _ id: Int32) throws -> RTCDataChannel {
+      let c = RTCDataChannelConfiguration()
+      c.isNegotiated = true
+      c.channelId = id
+      if id == 2 {
+        c.isOrdered = false
+        c.maxRetransmits = 0
+      }
+      guard let dc = connection.dataChannel(forLabel: name, configuration: c) else {
+        throw LinkError("无法建立输入通道")
+      }
+      return dc
+    }
+    channel = try make("control", 0)
+    motion = try make("pointer", 2)
+    if host {
+      let capture = Screen(Self.factory)
+      screen = capture
+      let track = Self.factory.videoTrack(with: capture.source, trackId: "screen")
+      let options = RTCRtpTransceiverInit()
+      options.direction = .sendOnly
+      let encoding = RTCRtpEncodingParameters()
+      encoding.maxBitrateBps = NSNumber(value: mode.bitrate)
+      encoding.maxFramerate = NSNumber(value: mode.fps)
+      options.sendEncodings = [encoding]
+      guard pc.addTransceiver(with: track, init: options) != nil else { throw LinkError("视频初始化失败") }
+    } else {
+      screen = nil
+    }
+    channel.delegate = messages
+    motion.delegate = messages
+  }
+  func local(progress: (Double) -> Void = { _ in }) async throws -> String {
+    let desc: RTCSessionDescription
+    if host {
+      desc = try await pc.offer(for: constraints)
+    } else {
+      desc = try await pc.answer(for: constraints)
+    }
+    try await pc.setLocalDescription(desc)
+    let start = ProcessInfo.processInfo.systemUptime
+    var mappedAt: Double?
+    while true {
+      try Task.checkCancellation()
+      if pc.iceGatheringState == .complete { break }
+      let elapsed = ProcessInfo.processInfo.systemUptime - start
+      if elapsed >= 6 { break }
+      // A VPN or an unrelated interface may keep ICE running after a mapping
+      // is ready. Allow a short window for additional interface candidates.
+      if mappedAt == nil, pc.localDescription?.sdp.contains(" typ srflx") == true {
+        mappedAt = elapsed
+      }
+      if let mappedAt, elapsed - mappedAt >= 0.5 { break }
+      progress(elapsed / 6)
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    try Task.checkCancellation()
+    guard let sdp = pc.localDescription?.sdp else { throw LinkError("无法获取网络地址") }
+    return sdp
+  }
+  func remote(_ sdp: String) async throws {
+    try await pc.setRemoteDescription(
+      RTCSessionDescription(type: host ? .answer : .offer, sdp: sdp))
+  }
+  func send(_ data: Data, move: Bool = false) {
+    let dc = move ? motion : channel
+    guard dc.readyState == .open, !move || dc.bufferedAmount < 4096 else { return }
+    _ = dc.sendData(RTCDataBuffer(data: data, isBinary: true))
+  }
+  func close() {
+    guard !closed else { return }
+    closed = true
+    messages.deliver = nil
+    screen?.stop()
+    channel.close()
+    motion.close()
+    pc.close()
+  }
+  private var last: (time: Double, bytes: Double, frames: Double)?
+  private(set) var summary = ""
+  func verify() async throws -> Bool {
+    if [.failed, .disconnected, .closed].contains(pc.connectionState)
+      || channel.readyState == .closed
+    {
+      throw LinkError("连接已断开")
+    }
+    guard channel.readyState == .open else { return false }
+    let report = await pc.statistics()
+    let all = report.statistics
+    let transports = all.values.filter { $0.type == "transport" }
+    guard !transports.isEmpty else { return false }
+    var rtt = 0.0
+    var total = 0
+    for t in transports {
+      guard let id = t.values["selectedCandidatePairId"] as? String, let pair = all[id] else {
+        return false
+      }
+      for name in ["localCandidateId", "remoteCandidateId"] {
+        guard let cid = pair.values[name] as? String, let c = all[cid],
+          let kind = c.values["candidateType"] as? String,
+          ["host", "srflx", "prflx"].contains(kind),
+          c.values["protocol"] as? String == "udp"
+        else { throw LinkError("无法确认媒体传输路径，已断开") }
+      }
+      for key in ["bytesSent", "bytesReceived"] {
+        if let count = t.values[key] as? NSNumber {
+          total += count.intValue
+        }
+      }
+      rtt = ((pair.values["currentRoundTripTime"] as? NSNumber)?.doubleValue ?? 0) * 1000
+    }
+    let increment = total >= previousBytes ? total - previousBytes : total
+    sessionBytes += increment
+    previousBytes = total
+    summary = String(format: "UDP 直连 · 总计 %.1f MB · %.0f ms RTT", Double(sessionBytes) / 1e6, rtt)
+    if let stats = all.values.first(where: {
+      $0.type == (host ? "outbound-rtp" : "inbound-rtp") && $0.values["frameWidth"] != nil
+    }) {
+      func num(_ key: String) -> Double { (stats.values[key] as? NSNumber)?.doubleValue ?? 0 }
+      let bytes = num(host ? "bytesSent" : "bytesReceived")
+      let frames = num(host ? "framesEncoded" : "framesDecoded")
+      let now = report.timestamp_us / 1e6
+      if let last, now > last.time {
+        let dt = now - last.time
+        summary += String(
+          format: "  ·  H.264  %.0f×%.0f  ·  %.0f fps  ·  %.1f Mbps", num("frameWidth"),
+          num("frameHeight"), (frames - last.frames) / dt, (bytes - last.bytes) * 8e-6 / dt)
+      }
+      last = (now, bytes, frames)
+    }
+    return true
+  }
+}
+
+// Apple's default WebRTC factory advertises level 3.1, insufficient for 1080p60.
+// Level 5.1 covers up to 2560x1440 at 60 fps.
+private func desktopCodecs(_ list: [RTCVideoCodecInfo]) -> [RTCVideoCodecInfo] {
+  list.map { codec in
+    var parameters = codec.parameters
+    if let profile = parameters["profile-level-id"] {
+      parameters["profile-level-id"] = String(profile.prefix(4)) + "33"
+    }
+    return RTCVideoCodecInfo(name: codec.name, parameters: parameters)
+  }
+}
+private final class DesktopEncoder: RTCVideoEncoderFactoryH264 {
+  override func supportedCodecs() -> [RTCVideoCodecInfo] { desktopCodecs(super.supportedCodecs()) }
+}
+private final class DesktopDecoder: RTCVideoDecoderFactoryH264 {
+  override func supportedCodecs() -> [RTCVideoCodecInfo] { desktopCodecs(super.supportedCodecs()) }
+}

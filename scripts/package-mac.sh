@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+sh scripts/webrtc.sh
+build_arch() {
+  SWIFTLINK_ARCH="$1" sh scripts/native-compile.sh -O -whole-module-optimization -lto=llvm-full \
+    -o "target/native/SwiftLink-$1"
+}
+build_arch arm64 &
+arm_pid=$!
+build_arch x86_64 &
+intel_pid=$!
+result=0
+wait "$arm_pid" || result=1
+wait "$intel_pid" || result=1
+test "$result" = 0
+app=target/release/SwiftLink.app
+mkdir -p "$app/Contents/MacOS"
+bin="$app/Contents/MacOS/SwiftLink"
+rtc="$app/Contents/Frameworks/WebRTC.framework"
+framework=WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework
+mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
+unzip -p .cache/mac/M159.zip WebRTC.xcframework/LICENSE > "$app/Contents/Resources/WebRTC-LICENSE"
+ditto "target/native/$framework" "$rtc"
+lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
+lipo -create target/aarch64-apple-darwin/release/swiftlink \
+  target/x86_64-apple-darwin/release/swiftlink -output target/release/swiftlink
+for file in "$bin" "$rtc/WebRTC" target/release/swiftlink; do
+  lipo "$file" -verify_arch arm64 x86_64
+done
+codesign --force --sign - target/release/swiftlink
+codesign --force --sign - "$rtc"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>SwiftLink</string>
+<key>CFBundleIdentifier</key><string>local.swiftlink.desktop</string>
+<key>CFBundleExecutable</key><string>SwiftLink</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSBonjourServices</key><array><string>_swiftlink._tcp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>SwiftLink 需要在局域网内与配对的 Mac 建立 UDP 直连。</string>
+<key>NSScreenCaptureUsageDescription</key><string>确认共享后，SwiftLink 将主屏幕画面发送到配对设备。</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict --all-architectures "$app"
+# Avoid AppleDouble sidecars in the signed WebRTC framework on Finder extraction.
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" target/release/SwiftLink.zip
+if test "${SWIFTLINK_STAGE_ONLY:-0}" = 1; then exit 0; fi
+mkdir -p dist
+mv target/release/SwiftLink.zip dist/SwiftLink-macOS-universal.zip
