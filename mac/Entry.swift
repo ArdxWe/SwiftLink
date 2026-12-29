@@ -5,8 +5,6 @@ import WebRTC
 @main struct Entry {
   @MainActor static func main() {
     if CommandLine.arguments.contains("--smoke") {
-      setenv("SWIFTLINK_STUN", "", 1)
-      setenv("SWIFTLINK_SIGNALING", "", 1)
       let app = NSApplication.shared
       app.setActivationPolicy(.prohibited)
       Task { @MainActor in
@@ -68,21 +66,8 @@ private struct DisconnectButton: View {
 
 struct MainView: View {
   @ObservedObject var s: Session
-  @State private var copied = false
-  private enum Options: String, Identifiable {
-    case cloud, manual, network
-    var id: String { rawValue }
-  }
-  @State private var options: Options?
-  @AppStorage("localOnly") private var localOnly = false
-  @State private var invitation = ""
-  private var useCloud: Bool { !localOnly }
   private func startCode(host: Bool) {
-    if !localOnly {
-      s.startCloud(host: host, profile: .standard)
-    } else {
-      s.startNearby(host: host)
-    }
+    s.startCloud(host: host, profile: .standard)
   }
   private var settings: some View {
     Menu {
@@ -91,55 +76,19 @@ struct MainView: View {
           Text("\(mode.rawValue)p · \(mode.fps) fps").tag(mode)
         }
       }
-      Button("跨网设置…") { options = .cloud }
-      Divider()
-      Button("手动邀请…") {
-        invitation = ""
-        options = .manual
-      }
-      Button("邀请设置…") { options = .network }
     } label: {
       Image(systemName: "gearshape").font(.title3)
-    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("连接设置")
-      .accessibilityLabel("连接设置")
-  }
-  @ViewBuilder private func sheet(_ item: Options) -> some View {
-    switch item {
-    case .cloud: CloudSettings()
-    case .network: NetworkSettings()
-    case .manual:
-      VStack(alignment: .leading, spacing: 16) {
-        Text("手动邀请").font(.title2.bold())
-        Button("创建邀请") {
-          options = nil
-          s.start(host: true)
-        }
-        Divider()
-        TextField("粘贴完整邀请 SL1.…", text: $invitation).textFieldStyle(.roundedBorder)
-        HStack {
-          Button("取消") { options = nil }.keyboardShortcut(.cancelAction)
-          Spacer()
-          Button("连接") {
-            s.text = invitation
-            options = nil
-            s.start(host: false)
-          }
-          .disabled(invitation.isEmpty).keyboardShortcut(.defaultAction)
-        }
-      }.frame(width: 400).padding(24)
-    }
+    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("共享画质")
+      .accessibilityLabel("共享画质")
   }
   var body: some View {
     Group {
       if s.phase == .home {
-        Welcome(s: s, cloud: useCloud, settings: settings, start: startCode)
+        Welcome(s: s, settings: settings, start: startCode)
       } else {
         sessionView
       }
     }
-    .sheet(item: $options, onDismiss: { invitation = "" }) { sheet($0) }
-    .onChange(of: s.phase) { _, next in if next != .home { options = nil } }
-    .onChange(of: s.exported) { _, _ in copied = false }
   }
   private var sessionView: some View {
     VStack(spacing: 0) {
@@ -184,12 +133,6 @@ struct MainView: View {
     }
     .background(LinkBackground())
   }
-  func pasteField(_ name: String) -> some View {
-    HStack {
-      TextField(name, text: $s.text).textFieldStyle(.roundedBorder)
-      Button("粘贴") { s.text = NSPasteboard.general.string(forType: .string) ?? "" }
-    }
-  }
   func panel<Content: View>(_ name: String, _ icon: String, @ViewBuilder _ content: () -> Content)
     -> some View
   {
@@ -216,42 +159,17 @@ struct MainView: View {
       if let value = s.gathering {
         panel(s.host ? "正在创建邀请" : "正在生成应答", "network") {
           ProgressView(value: value)
-          Text(
-            s.linkedName == nil && s.nearbyCode == nil && s.cloud == nil
-              ? "正在查找直连地址，最多等待 6 秒。完成后即可复制\(s.host ? "邀请" : "应答")。" : "正在自动交换连接信息，无需复制邀请。")
+          Text("正在自动交换连接信息，无需复制邀请。")
         }
       } else {
         ProgressView(s.status)
       }
-    case .invitation, .answer:
+    case .invitation:
       if let code = s.cloudCode {
         panel("连接码", "cloud") {
           Text(code).font(.system(size: 40, weight: .semibold, design: .monospaced)).tracking(6)
             .textSelection(.enabled)
-          Text("请在另一台运行新版 SwiftLink 的电脑 上输入此码。仅限一次，3 分钟内有效。共享前请核对校验码。")
-        }
-      } else if let code = s.nearbyCode {
-        panel("连接码", "network") {
-          Text(code).font(.system(size: 40, weight: .semibold, design: .monospaced)).tracking(6)
-            .textSelection(.enabled)
-          Text("让对方输入此码，连接信息会自动交换。连接码在局域网内可见，请在共享前核对双方的校验码。")
-        }
-      } else {
-        panel(s.host ? "发出邀请" : "将应答发回共享端", "paperplane") {
-          if !s.exported.isEmpty {
-            Text("请通过私密渠道发送。配对信息包含临时连接凭据。")
-            Button(copied ? "已复制" : s.host ? "复制邀请" : "复制应答") {
-              let board = NSPasteboard.general
-              board.clearContents()
-              copied = board.setString(s.exported, forType: .string)
-            }.controlSize(.large).buttonStyle(.borderedProminent)
-          }
-          if s.host && !s.automatic {
-            pasteField("粘贴对方的应答")
-            Button("确认应答") { s.submit() }.disabled(s.text.isEmpty)
-          } else {
-            Text("等待对端连接…").foregroundStyle(.secondary)
-          }
+          Text("请在另一台运行新版 SwiftLink 的电脑上输入此码。仅限一次，3 分钟内有效。共享前请核对校验码。")
         }
       }
     case .verify:

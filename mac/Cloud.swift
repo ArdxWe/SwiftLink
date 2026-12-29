@@ -1,5 +1,5 @@
 import CryptoKit
-import SwiftUI
+import Foundation
 
 struct CloudProfile {
   let endpoint: URL
@@ -15,7 +15,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   ) { completionHandler(nil) }
 }
 
-@MainActor final class CloudCall {
+@MainActor class CloudCall {
   struct Reply: Decodable {
     let token: String?
     let code: String?
@@ -105,37 +105,5 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   }
   func close() {
     if token != nil { Task { _ = try? await request("close") } }
-  }
-}
-
-struct CloudSettings: View {
-  @Environment(\.dismiss) private var dismiss
-  @AppStorage("localOnly") private var localOnly = false
-  @State private var note = "两端使用新版 SwiftLink 即可跨网配对。"
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      Label("连接方式", systemImage: "network").font(.title3.bold())
-      Toggle("仅使用局域网连接码", isOn: $localOnly)
-      Text(localOnly ? "仅限同一局域网的两台 Mac。连接 Windows 时请关闭此选项。" : "配对服务交换加密的连接信息，画面和键鼠数据通过 UDP 直连。")
-        .foregroundStyle(.secondary)
-      if !localOnly {
-        HStack {
-          Text(note).font(.callout)
-          Spacer()
-          Button("检查服务") {
-            Task {
-              do {
-                let reply = try await CloudCall(.standard).request("status")
-                note = reply.directOnly == true ? "配对服务可用" : "配对服务不兼容"
-              } catch { note = error.localizedDescription }
-            }
-          }
-        }
-      }
-      HStack {
-        Spacer()
-        Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
-      }
-    }.frame(width: 430).padding(24)
   }
 }

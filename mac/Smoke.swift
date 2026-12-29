@@ -36,13 +36,13 @@ private final class Counter: NSObject, RTCVideoRenderer {
     host.close()
     viewer.close()
   }
-  let a = try Pairing(server: nil)
+  let a = try Pairing()
   let invite = try a.invitation(a.seal(await host.local(), type: "offer"))
-  let b = try Pairing(invite: invite, server: nil)
-  guard let body = b.offerBody else { throw LinkError("manual invitation") }
+  let b = try Pairing(invite: invite)
+  guard let body = b.offerBody else { throw LinkError("invitation") }
   let offer = try b.open(body, type: "offer")
   guard
-    (try? Pairing(server: nil).validate(
+    (try? Pairing().validate(
       offer + "a=candidate:1 1 UDP 123 127.0.0.1 9000 typ relay\r\n", type: "offer"))
       == nil,
     (try? a.open(body, type: "answer")) == nil
@@ -148,6 +148,66 @@ private final class MemoryStore: DeviceStore {
   }
   override func write(_ book: Book) throws { bytes = try JSONEncoder().encode(book) }
 }
+@MainActor private final class MemoryHub {
+  var code = ""
+  var host = ""
+  var guest = ""
+  var hostKey = ""
+  var guestKey = ""
+  var offer: String?
+  var answer: String?
+  var phase = 0
+}
+@MainActor private final class MemoryCloud: CloudCall {
+  let hub: MemoryHub
+  var myToken = ""
+  init(_ hub: MemoryHub) {
+    self.hub = hub
+    super.init(.standard)
+  }
+  override func request(_ op: String, _ fields: [String: String] = [:]) async throws -> Reply {
+    let empty = Reply(token: nil, code: nil, body: nil, key: nil, directOnly: nil)
+    switch op {
+    case "create":
+      hub.code = String(Int.random(in: 100000...999999))
+      hub.host = UUID().uuidString
+      hub.hostKey = fields["key"] ?? ""
+      hub.phase = 0
+      myToken = hub.host
+      return Reply(token: hub.host, code: hub.code, body: nil, key: nil, directOnly: nil)
+    case "join":
+      guard fields["code"] == hub.code, hub.phase == 0 else { throw LinkError("连接码无效") }
+      hub.guest = UUID().uuidString
+      hub.guestKey = fields["key"] ?? ""
+      hub.phase = 1
+      myToken = hub.guest
+      return Reply(token: hub.guest, code: nil, body: nil, key: hub.hostKey, directOnly: nil)
+    case "offer":
+      hub.offer = fields["body"]
+      hub.phase = 2
+      return empty
+    case "answer":
+      hub.answer = fields["body"]
+      hub.phase = 3
+      return empty
+    case "poll":
+      if myToken == hub.host && hub.phase == 1 {
+        return Reply(token: nil, code: nil, body: nil, key: hub.guestKey, directOnly: nil)
+      }
+      if myToken == hub.guest && hub.phase == 2 {
+        return Reply(token: nil, code: nil, body: hub.offer, key: nil, directOnly: nil)
+      }
+      if myToken == hub.host && hub.phase == 3 {
+        let ans = hub.answer
+        hub.phase = 0
+        return Reply(token: nil, code: nil, body: ans, key: nil, directOnly: nil)
+      }
+      return empty
+    default:
+      return empty
+    }
+  }
+}
 @MainActor private func checkSession(initialControl: Bool) async throws {
   let desktop = RecordingDesktop()
   desktop.trusted = initialControl
@@ -170,24 +230,15 @@ private final class MemoryStore: DeviceStore {
     }
     throw LinkError("会话状态超时")
   }
-  if initialControl {
-    host.startNearby(host: true)
-    try await waitFor(host, .invitation)
-    viewer.text = host.nearbyCode ?? ""
-    guard viewer.validCode, host.exported.isEmpty else { throw LinkError("连接码异常") }
-    viewer.startNearby(host: false)
-  } else {
-    host.start(host: true)
-    try await waitFor(host, .invitation)
-    viewer.text = host.exported
-    viewer.start(host: false)
-    try await waitFor(viewer, .answer)
-    host.text = viewer.exported
-    host.submit()
-  }
+  let hub = MemoryHub()
+  host.startCloud(host: true, service: MemoryCloud(hub))
+  try await waitFor(host, .invitation)
+  viewer.text = host.cloudCode ?? ""
+  guard viewer.validCode else { throw LinkError("连接码异常") }
+  viewer.startCloud(host: false, service: MemoryCloud(hub))
   try await waitFor(host, .verify)
   try await waitFor(viewer, .verify)
-  if initialControl { print("PASS local six-digit code and automatic offer/answer") }
+  if initialControl { print("PASS six-digit code and automatic offer/answer") }
   guard host.pin == viewer.pin, host.pin.count == 6, host.peer?.screen?.stream == nil, !host.control
   else { throw LinkError("授权前状态异常") }
   guard RTCMTLNSVideoView.isMetalAvailable() else { throw LinkError("Metal unavailable") }

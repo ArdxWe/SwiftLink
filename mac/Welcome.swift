@@ -84,7 +84,6 @@ private struct LinkButton: ButtonStyle {
 
 struct Welcome<Settings: View>: View {
   @ObservedObject var s: Session
-  let cloud: Bool
   let settings: Settings
   let start: (Bool) -> Void
   @FocusState private var focused: Bool
@@ -99,7 +98,7 @@ struct Welcome<Settings: View>: View {
               .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 10))
             Text("SwiftLink").font(.system(size: 23, weight: .bold, design: .rounded))
             Spacer()
-            Label(cloud ? "跨网配对" : "仅限同一局域网", systemImage: cloud ? "cloud" : "wifi")
+            Label("跨网配对", systemImage: "cloud")
               .foregroundStyle(.secondary)
             Divider().frame(height: 16).padding(.horizontal, 4)
             settings

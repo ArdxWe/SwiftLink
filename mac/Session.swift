@@ -3,14 +3,13 @@ import SwiftUI
 import WebRTC
 
 @MainActor final class Session: ObservableObject {
-  enum Phase { case home, preparing, invitation, answer, verify, sharing, watching }
+  enum Phase { case home, preparing, invitation, verify, sharing, watching }
   @Published var phase = Phase.home
   @Published var status = "就绪 · 仅直连"
   @Published private(set) var cloudCode: String?
   private(set) var cloud: CloudCall?
   @Published var gathering: Double?
   @Published var stats = ""
-  @Published var exported = ""
   @Published var text = ""
   @Published var pin = ""
   @Published var mode = Mode.wide
@@ -34,8 +33,6 @@ import WebRTC
   var host: Bool { peer?.host == true }
   private(set) var peer: Peer?
   private var pairing: Pairing?
-  private var nearby: Nearby?
-  @Published private(set) var nearbyCode: String?
   var validCode: Bool { text.utf8.count == 6 && text.utf8.allSatisfy { (48...57).contains($0) } }
   private var job: Task<Void, Never>?
   private var monitor: Task<Void, Never>?
@@ -97,9 +94,6 @@ import WebRTC
     activity = nil
     peer?.close()
     peer = nil
-    nearby?.stop()
-    nearby = nil
-    nearbyCode = nil
     pairing = nil
     cloud?.close()
     cloud = nil
@@ -109,7 +103,6 @@ import WebRTC
     status = reason
     stats = ""
     text = ""
-    exported = ""
     pin = ""
     control = false
     canSwitch = false
@@ -191,49 +184,9 @@ import WebRTC
     default: break
     }
   }
-  func startNearby(host: Bool) {
-    guard phase == .home else { return }
-    if host {
-      nearbyCode = String(Int.random(in: 100000...999999))
-      start(host: true)
-    } else {
-      guard validCode else { return }
-      nearbyCode = text
-      phase = .preparing
-      status = "正在查找共享端，请确认两台 Mac 在同一局域网"
-      do { exchangeNearby(try Nearby(code: text)) } catch {
-        end(error.localizedDescription)
-        return
-      }
-      job = Task { [weak self] in
-        do { try await Task.sleep(for: .seconds(20)) } catch { return }
-        self?.end("未找到共享端，请检查连接码和局域网")
-      }
-    }
-  }
-
-  private func exchangeNearby(_ link: Nearby) {
-    nearby = link
-    link.onFailure = { [weak self] in
-      self?.end("局域网配对失败，请重新生成连接码")
-    }
-    link.onMessage = { [weak self] message in
-      guard let self else { return }
-      if self.host {
-        guard self.phase == .invitation else { return }
-        self.run { [self] p, pair in try await self.setAnswer(message, p, pair) }
-      } else {
-        self.job?.cancel()
-        self.text = message
-        self.phase = .home
-        self.start(host: false)
-      }
-    }
-  }
-
-  func startCloud(host: Bool, profile: CloudProfile) {
+  func startCloud(host: Bool, profile: CloudProfile = .standard, service: CloudCall? = nil) {
     guard phase == .home, host || validCode else { return }
-    let service = CloudCall(profile)
+    let service = service ?? CloudCall(profile)
     cloud = service
     if host {
       text = ""
@@ -252,28 +205,16 @@ import WebRTC
         self.start(host: false)
       } catch { if self?.cloud === service { self?.end(error.localizedDescription) } }
     }
-
   }
 
-  func start(host: Bool) {
-    guard phase == .home else { return }
+  private func start(host: Bool) {
+    guard phase == .home, cloud != nil || call != nil else { return }
     do {
-      let pair: Pairing
-      if cloud != nil || call != nil || nearbyCode != nil {
-        pair = try Pairing(invite: host ? nil : text, server: nil)
-      } else {
-        pair = try Pairing(invite: host ? nil : text)
-      }
-      let p: Peer
-      if cloud != nil {
-        p = try Peer(
-          host: host, mode: mode,
-          stun: CommandLine.arguments.contains("--smoke") ? "" : "stun:stun.cloudflare.com:3478")
-      } else if call != nil || nearbyCode != nil {
-        p = try Peer(host: host, mode: mode, stun: "")
-      } else {
-        p = try Peer(host: host, mode: mode)
-      }
+      let pair = try Pairing(invite: host ? nil : text)
+      let stun =
+        cloud != nil && !CommandLine.arguments.contains("--smoke")
+        ? "stun:stun.cloudflare.com:3478" : ""
+      let p = try Peer(host: host, mode: mode, stun: stun)
       peer = p
       pairing = pair
       p.onMessage = { [weak self] data, move in self?.receive(data, move: move) }
@@ -293,12 +234,7 @@ import WebRTC
       }
       run { [self] p, pair in
         if !host {
-          let body: String
-          if let offer = pair.offerBody {
-            body = offer
-          } else {
-            body = try await pair.exchange("offer")
-          }
+          guard let body = pair.offerBody else { throw LinkError("无效邀请") }
           try Task.checkCancellation()
           try await p.remote(pair.open(body, type: "offer"))
         }
@@ -327,22 +263,6 @@ import WebRTC
           }
           return
         }
-        if let nearbyCode {
-          guard phase == .preparing else { return }
-          if host {
-            phase = .invitation
-            status = "等待对方输入连接码 · 3 分钟内有效"
-            exchangeNearby(
-              try Nearby(
-                code: nearbyCode, offer: pair.invitation(encrypted)))
-          } else {
-            guard let nearby else { throw LinkError("局域网配对已取消") }
-            try nearby.send(encrypted)
-            deadline = Date().addingTimeInterval(20)
-            status = "正在测试 UDP 连接"
-          }
-          return
-        }
         if let call {
           if phase != .preparing { return }
           let response = DeviceSignal(
@@ -350,40 +270,15 @@ import WebRTC
           awaitingAnswer = host
           try directory.send(response, to: call.device)
           status = "正在与「" + call.device.name + "」建立直连"
-          return
-        }
-        if pair.automatic && phase == .preparing { status = "正在提交加密配对信息" }
-        if pair.automatic { _ = try await pair.exchange(type, body: encrypted) }
-        try Task.checkCancellation()
-        if phase != .preparing { return }
-        if host {
-          exported = pair.invitation(encrypted)
-          status = "邀请已生成 · 3 分钟内有效"
-          phase = .invitation
-          if pair.automatic {
-            let response = try await pair.exchange("answer")
-            try Task.checkCancellation()
-            try await setAnswer(response, p, pair)
-          }
-        } else {
-          exported = pair.automatic ? "" : encrypted
-          phase = .answer
-          status = "等待共享端确认"
         }
       }
     } catch { end(error.localizedDescription) }
-  }
-  var automatic: Bool { cloud != nil || pairing?.automatic == true }
-  func submit() {
-    guard phase == .invitation, !automatic else { return }
-    run { [self] p, pair in try await setAnswer(text, p, pair) }
   }
   private func setAnswer(_ reply: String, _ p: Peer, _ pair: Pairing) async throws {
     let sdp = try pair.open(reply, type: "answer")
     phase = .preparing
     status = "正在测试 UDP 连接"
     text = ""
-    exported = ""
     deadline = Date().addingTimeInterval(cloud == nil ? 20 : 35)
     try await p.remote(sdp)
   }
@@ -403,13 +298,9 @@ import WebRTC
       let pairing
     {
       pin = try pairing.pin([local.sdp, remote.sdp])
-      nearby?.stop()
-      nearby = nil
-      nearbyCode = nil
       phase = .verify
       status = "已连接 · 等待共享端授权"
       text = ""
-      exported = ""
       if !host { p.send(Data("switch-v1".utf8)) }
       if host && call != nil && NSApp.activationPolicy() == .regular {
         NSApp.requestUserAttention(.informationalRequest)
