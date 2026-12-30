@@ -97,6 +97,7 @@ private final class Counter: NSObject, RTCVideoRenderer {
                   "mimeType", "frames", "framesEncoded", "framesDecoded", "packetsSent",
                   "encoderImplementation", "decoderImplementation", "frameWidth", "bytesSent",
                   "bytesReceived", "framesPerSecond", "qualityLimitationReason",
+                  "totalEncodeTime", "targetBitrate", "framesSent", "totalPacketSendDelay",
                 ].contains($0.key)
               })
           }
@@ -111,9 +112,12 @@ private final class Counter: NSObject, RTCVideoRenderer {
   else {
     throw LinkError("no decoded frames or input channel")
   }
-  print(
-    "PASS", size, "decoded fps",
-    Double(count - baseline) / (ProcessInfo.processInfo.systemUptime - start))
+  let fps = Double(count - baseline) / (ProcessInfo.processInfo.systemUptime - start)
+  print(host.details)
+  if CommandLine.arguments.contains("--require-60"), fps < 58 {
+    throw LinkError("Decoded only \(fps) fps, expected at least 58")
+  }
+  print("PASS", size, "decoded fps", fps)
 }
 
 @MainActor private final class RecordingDesktop: LocalDesktop {

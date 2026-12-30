@@ -107,8 +107,13 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
         throw LinkError("Failed to initialize video")
       }
       let parameters = transceiver.sender.parameters
-      parameters.degradationPreference = NSNumber(
-        value: RTCDegradationPreference.maintainResolution.rawValue)
+      #if SWIFTLINK_X264
+      // Keep native NV12 dimensions. Congestion control still adjusts the encoder bitrate.
+      let preference = RTCDegradationPreference.maintainFramerateAndResolution
+      #else
+      let preference = RTCDegradationPreference.maintainFramerate
+      #endif
+      parameters.degradationPreference = NSNumber(value: preference.rawValue)
       transceiver.sender.parameters = parameters
       applyBitrate()
     } else {
@@ -185,7 +190,8 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     motion.close()
     pc.close()
   }
-  private var last: (time: Double, bytes: Double, frames: Double)?
+  private var last: (time: Double, bytes: Double, frames: Double, source: Double?, encode: Double)?
+  private(set) var details = ""
   private(set) var summary = ""
   func verify() async throws -> Bool {
     if [.failed, .disconnected, .closed].contains(pc.connectionState)
@@ -229,14 +235,32 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       func num(_ key: String) -> Double { (stats.values[key] as? NSNumber)?.doubleValue ?? 0 }
       let bytes = num(host ? "bytesSent" : "bytesReceived")
       let frames = num(host ? "framesEncoded" : "framesDecoded")
+      let source = all.values.first { $0.type == "media-source" && $0.values["frames"] != nil }
+      let captured = (source?.values["frames"] as? NSNumber)?.doubleValue
+      let encode = num("totalEncodeTime")
       let now = report.timestamp_us / 1e6
       if let last, now > last.time {
         let dt = now - last.time
         summary += String(
           format: "  ·  H.264  %.0f×%.0f  ·  %.0f fps  ·  %.1f Mbps", num("frameWidth"),
           num("frameHeight"), (frames - last.frames) / dt, (bytes - last.bytes) * 8e-6 / dt)
+        if host {
+          var parts = [String]()
+          if let captured, let previous = last.source, captured >= previous {
+            parts.append(String(format: "Source %.1f fps", (captured - previous) / dt))
+          }
+          let count = frames - last.frames
+          parts.append(String(format: "Encoded %.1f fps", count / dt))
+          if count > 0, encode > last.encode {
+            parts.append(String(format: "%.1f ms/frame", 1000 * (encode - last.encode) / count))
+          }
+          if let reason = stats.values["qualityLimitationReason"] as? String {
+            parts.append("Limiter: " + reason)
+          }
+          details = parts.joined(separator: " · ")
+        }
       }
-      last = (now, bytes, frames)
+      last = (now, bytes, frames, captured, encode)
     }
     return true
   }
@@ -254,7 +278,16 @@ private func desktopCodecs(_ list: [RTCVideoCodecInfo]) -> [RTCVideoCodecInfo] {
   }
 }
 private final class DesktopEncoder: RTCVideoEncoderFactoryH264 {
+  #if SWIFTLINK_X264
+  override func createEncoder(_ info: RTCVideoCodecInfo) -> RTCVideoEncoder? { MotionEncoder() }
+  override func supportedCodecs() -> [RTCVideoCodecInfo] {
+    desktopCodecs(super.supportedCodecs()).filter {
+      $0.parameters["packetization-mode"] == "1" && $0.parameters["profile-level-id"]?.prefix(2) == "42"
+    }
+  }
+  #else
   override func supportedCodecs() -> [RTCVideoCodecInfo] { desktopCodecs(super.supportedCodecs()) }
+  #endif
 }
 private final class DesktopDecoder: RTCVideoDecoderFactoryH264 {
   override func supportedCodecs() -> [RTCVideoCodecInfo] { desktopCodecs(super.supportedCodecs()) }

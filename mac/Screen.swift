@@ -6,7 +6,7 @@ enum Mode: Int, CaseIterable {
   case hd = 720
   case full = 1080
   case wide = 1440
-  var fps: Int { self == .hd ? 30 : 60 }
+  var fps: Int { 60 }
   var bitrate: Int { self == .hd ? 5_000_000 : self == .full ? 12_000_000 : 22_000_000 }
   var startBitrate: Int { self == .hd ? 2_500_000 : self == .full ? 6_000_000 : 10_000_000 }
   var width: Int { rawValue * 16 / 9 }
@@ -18,7 +18,8 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   var onStop: (() -> Void)?
   let queue = DispatchQueue(label: "SwiftLink.screen", qos: .userInteractive)
   init(_ factory: RTCPeerConnectionFactory) {
-    source = factory.videoSource(forScreenCast: true)
+    // Use the realtime video pipeline for continuous motion, while still capturing the display.
+    source = factory.videoSource(forScreenCast: false)
     capturer = RTCVideoCapturer(delegate: source)
   }
   @MainActor func start(_ mode: Mode) async throws {
@@ -64,12 +65,14 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
         as? [[SCStreamFrameInfo: Any]],
       let status = items.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue
     else { return }
-    send(image)
+    let pts = buffer.presentationTimeStamp
+    guard pts.isNumeric else { return }
+    send(image, timestamp: pts.convertScale(1_000_000_000, method: .default).value)
   }
-  func send(_ image: CVPixelBuffer) {
+  func send(_ image: CVPixelBuffer, timestamp: Int64 = Int64(DispatchTime.now().uptimeNanoseconds)) {
     let frame = RTCVideoFrame(
       buffer: RTCCVPixelBuffer(pixelBuffer: image), rotation: ._0,
-      timeStampNs: Int64(DispatchTime.now().uptimeNanoseconds))
+      timeStampNs: timestamp)
     source.capturer(capturer, didCapture: frame)
   }
 }
