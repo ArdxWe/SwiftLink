@@ -6,15 +6,25 @@ build_arch() {
   SWIFTLINK_ARCH="$1" sh scripts/native-compile.sh -O -whole-module-optimization -lto=llvm-full \
     -o "target/native/SwiftLink-$1"
 }
-build_arch arm64 &
-arm_pid=$!
-build_arch x86_64 &
-intel_pid=$!
-result=0
-wait "$arm_pid" || result=1
-wait "$intel_pid" || result=1
-test "$result" = 0
-app=target/release/SwiftLink.app
+out=target/release
+archive=SwiftLink-macOS-universal.zip
+if test "${SWIFTLINK_X264:-0}" = 1; then
+  export X264_PREFIX=${X264_PREFIX:-$(brew --prefix x264)}
+  out=target/performance
+  archive=SwiftLink-macOS-60fps-arm64.zip
+  mkdir -p "$out"
+  SWIFTLINK_ARCH=arm64 sh scripts/native-compile.sh -O -whole-module-optimization -o "$out/SwiftLink"
+else
+  build_arch arm64 &
+  arm_pid=$!
+  build_arch x86_64 &
+  intel_pid=$!
+  result=0
+  wait "$arm_pid" || result=1
+  wait "$intel_pid" || result=1
+  test "$result" = 0
+fi
+app="$out/SwiftLink.app"
 mkdir -p "$app/Contents/MacOS"
 bin="$app/Contents/MacOS/SwiftLink"
 rtc="$app/Contents/Frameworks/WebRTC.framework"
@@ -22,16 +32,22 @@ framework=WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework
 mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
 # Older staging directories may contain the previous local relay configuration.
 if test -f "$app/Contents/Resources/relay.json"; then
-  mv "$app/Contents/Resources/relay.json" target/release/legacy-relay.json
+  mv "$app/Contents/Resources/relay.json" "$out/legacy-relay.json"
 fi
 unzip -p .cache/mac/M159.zip WebRTC.xcframework/LICENSE > "$app/Contents/Resources/WebRTC-LICENSE"
 cp assets/SwiftLink.icns "$app/Contents/Resources/SwiftLink.icns"
 cp assets/SwiftLink-mark.png "$app/Contents/Resources/SwiftLink-mark.png"
 ditto "target/native/$framework" "$rtc"
-lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
-for file in "$bin" "$rtc/WebRTC"; do
-  lipo "$file" -verify_arch arm64 x86_64
-done
+if test "${SWIFTLINK_X264:-0}" = 1; then
+  cp "$out/SwiftLink" "$bin"
+  cp "$X264_PREFIX/COPYING" "$app/Contents/Resources/x264-LICENSE"
+  lipo "$bin" -verify_arch arm64
+else
+  lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
+  for file in "$bin" "$rtc/WebRTC"; do
+    lipo "$file" -verify_arch arm64 x86_64
+  done
+fi
 codesign --force --sign - "$rtc"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -51,11 +67,15 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+if test "${SWIFTLINK_X264:-0}" = 1; then
+  plutil -replace LSMinimumSystemVersion -string 15.0 "$app/Contents/Info.plist"
+  plutil -replace CFBundleVersion -string 17 "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --all-architectures "$app"
 # Avoid AppleDouble sidecars in the signed WebRTC framework on Finder extraction.
-ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" target/release/SwiftLink.zip
+ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$out/SwiftLink.zip"
 if test "${SWIFTLINK_STAGE_ONLY:-0}" = 1; then exit 0; fi
 mkdir -p dist
-mv target/release/SwiftLink.zip dist/SwiftLink-macOS-universal.zip
+mv "$out/SwiftLink.zip" "dist/$archive"

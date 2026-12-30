@@ -49,3 +49,23 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Use `sh scripts/clean.sh` to remove build artifacts while keeping caches and release archives.
+
+### Apple Silicon 60 fps build (macOS 15+)
+
+For local testing on Apple Silicon, install Homebrew x264 and build the dedicated
+H.264 sender with the commands below. Set `X264_PREFIX` to override the Homebrew
+prefix. The app links libx264 statically and includes its license in Resources.
+This build uses the x264 superfast preset with zerolatency tuning and four slice
+threads. Expect higher CPU use and potentially higher bandwidth than VideoToolbox.
+
+```sh
+SWIFTLINK_X264=1 sh scripts/package-mac.sh
+target/performance/SwiftLink.app/Contents/MacOS/SwiftLink --smoke --require-60
+```
+
+The package is `dist/SwiftLink-macOS-60fps-arm64.zip`. The test sends synthetic
+1080p motion over local WebRTC and fails below 58 decoded fps after warmup. It
+does not test screen capture, TURN or the remote display. During a real sharing
+session hover over the stats to compare video source and encoded frame rates,
+average encode time and WebRTC's reported limiter. Static screens can produce
+fewer frames.

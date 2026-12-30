@@ -91,6 +91,7 @@ struct MainView: View {
         Spacer()
         if !s.stats.isEmpty {
           Text(s.stats)
+            .help(s.peer?.details.isEmpty == false ? s.peer?.details ?? s.stats : s.stats)
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
