@@ -243,14 +243,76 @@ impl Renderer {
         }
     }
 
+    fn set_processor(&mut self, output: DXGI_MODE_DESC) -> windows::core::Result<()> {
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: self.size.0,
+            InputHeight: self.size.1,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: output.Width,
+            OutputHeight: output.Height,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = unsafe { self.video_device.CreateVideoProcessorEnumerator(&content_desc)? };
+        let processor = unsafe { self.video_device.CreateVideoProcessor(&enumerator, 0)? };
+        unsafe {
+            self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (u32::from(self.bt709) << 2) | ((if self.full_range { 2 } else { 1 }) << 4),
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+            self.video_context
+                .VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            self.video_context
+                .VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+        }
+        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let tex = match &self.upload {
+            UploadPath::Dynamic(tex) => tex,
+            UploadPath::DoubleStaging { nv12, .. } => nv12,
+        };
+        let mut input_view = None;
+        unsafe {
+            self.video_device.CreateVideoProcessorInputView(
+                tex,
+                &enumerator,
+                &input_desc,
+                Some(&mut input_view),
+            )?;
+        }
+        self.enumerator = enumerator;
+        self.processor = processor;
+        self.input_view = input_view.unwrap();
+        self.set_output(output);
+        Ok(())
+    }
+
     pub fn show(&mut self, f: &Frame, viewport: (u32, u32)) -> windows::core::Result<()> {
         if self.viewport != viewport {
             // Per-frame target views have been dropped before Present. Keep the
             // source textures and decoder at their original resolution.
-            unsafe {
+            let output = unsafe {
                 self.swap.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-                self.set_output(self.swap.GetDesc()?.BufferDesc);
-            }
+                self.swap.GetDesc()?.BufferDesc
+            };
+            self.set_processor(output)?;
             self.viewport = viewport;
         }
         let (w, h) = (f.w as usize, f.h as usize);
