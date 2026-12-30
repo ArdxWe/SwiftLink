@@ -31,6 +31,7 @@ export class Hub {
     this.sql.exec("CREATE TABLE IF NOT EXISTS proofs (pub TEXT PRIMARY KEY, expires INTEGER)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS relay_routes (host TEXT PRIMARY KEY REFERENCES fallback(host) ON DELETE CASCADE, route TEXT NOT NULL)");
     this.rates = new Map();
+    this.locks = new Set();
   }
   limit(key, maximum, now) {
     const minute = Math.floor(now / 60000);
@@ -120,9 +121,12 @@ export class Hub {
       if (retry.issued & bit) return fail(403);
       run("UPDATE fallback SET ready=ready|? WHERE host=?",bit,row.host);
       if ((retry.ready | bit) !== 3) return reply({waiting:true});
+      // One in-flight mint per session so a failure cannot split the two roles.
+      if (this.locks.has(row.host)) return reply({waiting:true});
       if (!this.limit("turn:"+ip, 6, now) || !this.limit("total:turn", 20, now)) return fail(429);
       // Reserve before awaiting the provider so concurrent replays cannot mint more.
       run("UPDATE fallback SET issued=issued|? WHERE host=?",bit,row.host);
+      this.locks.add(row.host);
       try {
         // Pre-upgrade sessions without a route also use the legacy endpoint.
         const route = selfHosted(this.env)
@@ -136,6 +140,8 @@ export class Hub {
         console.warn("TURN issuance unavailable", e.name);
         run("UPDATE sessions SET phase=7 WHERE host=?",row.host);
         return reply({turn:null});
+      } finally {
+        this.locks.delete(row.host);
       }
     }
     if (op === "turn") return fail(403);
