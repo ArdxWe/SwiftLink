@@ -15,6 +15,13 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   ) { completionHandler(nil) }
 }
 
+struct TurnCredential: Decodable {
+  let username: String
+  let provider: String?
+  let endpoint: RelayEndpoint?
+  let credential: String
+}
+
 @MainActor class CloudCall {
   struct Reply: Decodable {
     let token: String?
@@ -22,12 +29,16 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     let body: String?
     let key: String?
     let directOnly: Bool?
+    var retry: Bool? = nil
+    var waiting: Bool? = nil
+    var turn: TurnCredential? = nil
   }
   private static let http = URLSession(
     configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
   private let profile: CloudProfile
   private let ephemeral = Curve25519.KeyAgreement.PrivateKey()
   private var token: String?
+  private(set) var canRetry = false
   private var invitation: String?
   init(_ profile: CloudProfile) { self.profile = profile }
 
@@ -63,14 +74,27 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   private func begin(_ op: String, code: String? = nil) async throws -> Reply {
     var fields = ["key": ephemeral.publicKey.rawRepresentation.url64]
     fields["code"] = code
+    fields["turn"] = "3"
+    if profile.endpoint == CloudProfile.standard.endpoint,
+      let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+      let seed = try? Data(contentsOf: dir.appendingPathComponent("SwiftLink/relay-device.key")),
+      let signer = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) {
+      let stamp = String(Int(Date().timeIntervalSince1970))
+      let message = ["SwiftLink-TURN-v3", op, code ?? "", ephemeral.publicKey.rawRepresentation.url64, stamp]
+        .joined(separator: "|")
+      fields["stamp"] = stamp
+      fields["proof"] = try signer.signature(for: Data(message.utf8)).url64
+    }
     let reply = try await request(op, fields)
     guard let value = reply.token, UUID(uuidString: value) != nil else { throw LinkError("配对凭据无效") }
+    canRetry = reply.retry == true
     token = value
     return reply
   }
   private func poll(_ field: KeyPath<Reply, String?>) async throws -> String {
     while true {
       let res = try await request("poll")
+      if res.retry == true { canRetry = true }
       if let value = res[keyPath: field] { return value }
       try await Task.sleep(for: .milliseconds(850))
     }
@@ -100,9 +124,20 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     self.invitation = nil
     _ = try await request("offer", ["body": bytes.url64])
     let answer = try await poll(\.body)
-    token = nil
+    if !canRetry { token = nil }
     return answer
   }
+  func relayCredentials() async throws -> TurnCredential {
+    canRetry = false
+    for _ in 0..<36 {
+      let reply = try await request("turn")
+      if let turn = reply.turn, !turn.username.isEmpty, !turn.credential.isEmpty { return turn }
+      if reply.waiting != true { throw LinkError("直连失败，中继不可用或已达用量限制") }
+      try await Task.sleep(for: .milliseconds(650))
+    }
+    throw LinkError("等待对方切换中继超时")
+  }
+  func relayBody() async throws -> String { try await poll(\.body) }
   func close() {
     if token != nil { Task { _ = try? await request("close") } }
   }

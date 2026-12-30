@@ -30,6 +30,7 @@ final class Pairing {
   private let key: SymmetricKey
   private let secret: String
   private var expiry = Int64(Date().timeIntervalSince1970 * 1000) + 180000
+  var relay = false
   let offerBody: String?
   init(invite: String? = nil) throws {
     if let invite {
@@ -62,14 +63,16 @@ final class Pairing {
       candidates.allSatisfy({ line in
         let fields = line.split(whereSeparator: { $0.isWhitespace })
         return fields.count >= 8 && fields[2] == "udp" && fields[6] == "typ"
-          && ["host", "srflx", "prflx"].contains(fields[7])
+          && (relay ? fields[7] == "relay" : ["host", "srflx", "prflx"].contains(fields[7]))
       })
     else { throw LinkError("无法验证 UDP 连接信息") }
   }
   func seal(_ sdp: String, type: String) throws -> String {
     try validate(sdp, type: type)
-    let data = try JSONEncoder().encode(Envelope(deadline: expiry, sdp: sdp))
-    let encrypted = try AES.GCM.seal(data, using: key, authenticating: Data(type.utf8))
+    let now = Int64(Date().timeIntervalSince1970 * 1000)
+    let deadline = relay ? max(expiry, now + 90000) : expiry
+    let data = try JSONEncoder().encode(Envelope(deadline: deadline, sdp: sdp))
+    let encrypted = try AES.GCM.seal(data, using: key, authenticating: Data((relay ? "relay-" + type : type).utf8))
     guard let combined = encrypted.combined else { throw LinkError("配对失败") }
     return combined.url64
   }
@@ -78,7 +81,7 @@ final class Pairing {
   }
   func open(_ text: String, type: String) throws -> String {
     let box = try AES.GCM.SealedBox(combined: Data(url64: text.filter { !$0.isWhitespace }))
-    let data = try AES.GCM.open(box, using: key, authenticating: Data(type.utf8))
+    let data = try AES.GCM.open(box, using: key, authenticating: Data((relay ? "relay-" + type : type).utf8))
     let value = try JSONDecoder().decode(Envelope.self, from: data)
     let now = Int64(Date().timeIntervalSince1970 * 1000)
     guard value.deadline > now, value.deadline <= now + 210000 else {

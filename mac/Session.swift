@@ -5,7 +5,7 @@ import WebRTC
 @MainActor final class Session: ObservableObject {
   enum Phase { case home, preparing, invitation, verify, sharing, watching }
   @Published var phase = Phase.home
-  @Published var status = "就绪 · 仅直连"
+  @Published var status = "就绪 · 优先直连"
   @Published private(set) var cloudCode: String?
   private(set) var cloud: CloudCall?
   @Published var gathering: Double?
@@ -36,6 +36,7 @@ import WebRTC
   var validCode: Bool { text.utf8.count == 6 && text.utf8.allSatisfy { (48...57).contains($0) } }
   private var job: Task<Void, Never>?
   private var monitor: Task<Void, Never>?
+  private var testingDirect = false
   private var deadline = Date.distantFuture
   private var grant: UInt64 = 0
   private var lastBeat = Date()
@@ -86,6 +87,7 @@ import WebRTC
       desktop.revoke(grant)
       grant = 0
     }
+    testingDirect = false
     job?.cancel()
     monitor?.cancel()
     job = nil
@@ -207,21 +209,21 @@ import WebRTC
     }
   }
 
-  private func start(host: Bool) {
+  private func start(host: Bool, retry: (Pairing, TurnCredential)? = nil) {
     guard phase == .home, cloud != nil || call != nil else { return }
     do {
-      let pair = try Pairing(invite: host ? nil : text)
+      let pair = try retry?.0 ?? Pairing(invite: host ? nil : text)
       let stun =
         cloud != nil && !CommandLine.arguments.contains("--smoke")
         ? "stun:stun.cloudflare.com:3478" : ""
-      let p = try Peer(host: host, mode: mode, stun: stun)
+      let p = try Peer(host: host, mode: mode, stun: stun, turn: retry?.1)
       peer = p
       pairing = pair
       p.onMessage = { [weak self] data, move in self?.receive(data, move: move) }
       phase = .preparing
-      status = "正在收集 UDP 地址"
+      status = p.relay ? "正在建立 TURN 中继" : "正在收集 UDP 地址"
       text = ""
-      deadline = Date().addingTimeInterval(call == nil ? 180 : 25)
+      deadline = Date().addingTimeInterval(p.relay ? 55 : (call == nil ? 180 : 25))
       activity = ProcessInfo.processInfo.beginActivity(
         options: [.userInitiated, .latencyCritical], reason: "SwiftLink 直连")
       monitor = Task { [weak self] in
@@ -233,6 +235,21 @@ import WebRTC
         } catch { if self?.peer === p { self?.end(error.localizedDescription) } }
       }
       run { [self] p, pair in
+        if p.relay, let cloud {
+          if !host {
+            let remote = try await cloud.relayBody()
+            try await p.remote(pair.open(remote, type: "offer"))
+          }
+          let type = host ? "offer" : "answer"
+          let local = try await p.local { _ in }
+          let body = try pair.seal(local, type: type)
+          _ = try await cloud.request(host ? "relayOffer" : "relayAnswer", ["body": body])
+          if host {
+            let remote = try await cloud.relayBody()
+            try await p.remote(pair.open(remote, type: "answer"))
+          }
+          return
+        }
         if !host {
           guard let body = pair.offerBody else { throw LinkError("无效邀请") }
           try Task.checkCancellation()
@@ -251,14 +268,15 @@ import WebRTC
             guard self.peer === p, phase == .preparing else { return }
             cloudCode = code
             phase = .invitation
-            status = "等待连接 · 仅直连"
+            status = "等待连接 · 优先直连"
             let response = try await cloud.answer()
             try Task.checkCancellation()
             try await setAnswer(response, p, pair)
           } else {
             _ = try await cloud.request("answer", ["body": encrypted])
             guard peer === p, phase == .preparing else { return }
-            deadline = Date().addingTimeInterval(35)
+            testingDirect = cloud.canRetry
+            deadline = Date().addingTimeInterval(testingDirect ? 12 : 35)
             status = "正在建立加密连接"
           }
           return
@@ -279,12 +297,41 @@ import WebRTC
     phase = .preparing
     status = "正在测试 UDP 连接"
     text = ""
-    deadline = Date().addingTimeInterval(cloud == nil ? 20 : 35)
     try await p.remote(sdp)
+    guard peer === p, pin.isEmpty else { return }
+    testingDirect = cloud?.canRetry == true
+    deadline = Date().addingTimeInterval(cloud == nil ? 20 : (testingDirect ? 12 : 35))
+  }
+  private func retryRelay(_ p: Peer) {
+    guard peer === p, let pair = pairing, let cloud else { return }
+    testingDirect = false
+    monitor?.cancel()
+    job?.cancel()
+    p.close()
+    if let activity { ProcessInfo.processInfo.endActivity(activity) }
+    activity = nil
+    cloudCode = nil
+    phase = .preparing
+    status = "直连未成功，正在申请 TURN 中继"
+    run { [self] _, _ in
+      let credential = try await cloud.relayCredentials()
+      try Task.checkCancellation()
+      guard peer === p else { return }
+      pair.relay = true
+      phase = .home
+      start(host: p.host, retry: (pair, credential))
+    }
   }
   private func tick(_ p: Peer) async throws {
+    guard peer === p else { return }
+    if testingDirect && deadline < Date() { retryRelay(p); return }
     if deadline < Date() { throw LinkError("连接或确认超时，请检查网络后重新邀请") }
-    let connected = try await p.verify()
+    let connected: Bool
+    do { connected = try await p.verify() }
+    catch {
+      if testingDirect && pin.isEmpty { retryRelay(p); return }
+      throw error
+    }
     try Task.checkCancellation()
     guard peer === p else { return }
     guard connected else {
@@ -297,9 +344,12 @@ import WebRTC
     if pin.isEmpty, let local = p.pc.localDescription, let remote = p.pc.remoteDescription,
       let pairing
     {
+      if testingDirect { cloud?.close() }
+      testingDirect = false
+      cloud = nil
       pin = try pairing.pin([local.sdp, remote.sdp])
       phase = .verify
-      status = "已连接 · 等待共享端授权"
+      status = p.relay ? "TURN 中继 · 等待共享端授权" : "已连接 · 等待共享端授权"
       text = ""
       if !host { p.send(Data("switch-v1".utf8)) }
       if host && call != nil && NSApp.activationPolicy() == .regular {

@@ -59,12 +59,14 @@ struct Envelope {
 }
 pub struct Pair {
     secret: [u8; 32],
+    pub relay: bool,
     deadline: u64,
 }
 impl Pair {
     pub fn new() -> Result<Self> {
         Ok(Self {
             secret: random()?,
+            relay: false,
             deadline: now() + 180000,
         })
     }
@@ -84,6 +86,7 @@ impl Pair {
             .map_err(|_| anyhow!("无效邀请"))?;
         let mut p = Self {
             secret,
+            relay: false,
             deadline: now() + 180000,
         };
         let sdp = p.unpack(parts.next().unwrap_or(""), "offer")?;
@@ -91,24 +94,36 @@ impl Pair {
         Ok((p, sdp))
     }
     pub fn pack(&self, sdp: &str, kind: &str) -> Result<String> {
-        validate(sdp, kind)?;
+        validate(sdp, kind, self.relay)?;
+        let deadline = if self.relay {
+            self.deadline.max(now() + 90000)
+        } else {
+            self.deadline
+        };
         seal(
             &self.secret,
-            kind,
+            &self.tag(kind),
             &serde_json::to_string(&Envelope {
-                deadline: self.deadline,
+                deadline,
                 sdp: sdp.into(),
             })?,
         )
     }
+    fn tag(&self, kind: &str) -> String {
+        if self.relay {
+            format!("relay-{kind}")
+        } else {
+            kind.into()
+        }
+    }
     pub fn unpack(&mut self, msg: &str, kind: &str) -> Result<String> {
-        let e: Envelope = serde_json::from_str(&open(&self.secret, kind, msg)?)?;
+        let e: Envelope = serde_json::from_str(&open(&self.secret, &self.tag(kind), msg)?)?;
         ensure!(
             e.deadline > now() && e.deadline <= now() + 210000,
             "连接码过期或两台电脑时间不同步"
         );
         self.deadline = self.deadline.min(e.deadline);
-        validate(&e.sdp, kind)?;
+        validate(&e.sdp, kind, self.relay)?;
         Ok(e.sdp)
     }
     pub fn pin(&self, a: &str, b: &str) -> Result<String> {
@@ -132,7 +147,7 @@ fn fingerprint(s: &str) -> Result<&str> {
     ensure!(lines.all(|x| x == fp), "指纹不匹配");
     Ok(fp)
 }
-fn validate(s: &str, kind: &str) -> Result<()> {
+fn validate(s: &str, kind: &str, relay: bool) -> Result<()> {
     fingerprint(s)?;
     let dir = if kind == "offer" {
         "a=sendonly"
@@ -154,12 +169,16 @@ fn validate(s: &str, kind: &str) -> Result<()> {
             f.len() >= 8
                 && f[2].eq_ignore_ascii_case("udp")
                 && f[6] == "typ"
-                && matches!(f[7], "host" | "srflx" | "prflx"),
-            "只支持 UDP 直连"
+                && (if relay {
+                    f[7] == "relay"
+                } else {
+                    matches!(f[7], "host" | "srflx" | "prflx")
+                }),
+            "连接地址与当前传输模式不匹配"
         );
         seen = true
     }
-    ensure!(seen, "没有找到直连地址");
+    ensure!(seen, "没有找到可用地址");
     Ok(())
 }
 use ring::{
@@ -167,7 +186,15 @@ use ring::{
     hkdf::{HKDF_SHA256, Salt},
 };
 
+#[derive(Deserialize)]
+pub struct Turn {
+    pub provider: Option<String>,
+    pub endpoint: Option<crate::relay_config::RelayEndpoint>,
+    pub username: String,
+    pub credential: String,
+}
 pub struct Cloud {
+    pub retry: bool,
     url: reqwest::Url,
     client: reqwest::Client,
     token: Option<String>,
@@ -192,6 +219,7 @@ impl Cloud {
             ephemeral: Some(ephemeral),
             public,
             token: None,
+            retry: false,
         })
     }
     fn wrapping_key(&mut self, encoded: &str, host: bool) -> Result<[u8; 32]> {
@@ -242,13 +270,17 @@ impl Cloud {
     }
     async fn begin(&mut self, op: &str, code: Option<&str>) -> Result<Value> {
         let res = self
-            .call(op, json!({"key":B.encode(&self.public),"code":code}))
+            .call(
+                op,
+                json!({"turn":"3","key":B.encode(&self.public),"code":code}),
+            )
             .await?;
         let token = field(&res, "token")?;
         ensure!(
             token.len() == 36 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
             "临时凭据无效"
         );
+        self.retry = res["retry"] == true;
         self.token = Some(token);
         Ok(res)
     }
@@ -265,9 +297,10 @@ impl Cloud {
         let key = self.wrapping_key(&field(&res, "key")?, false)?;
         open(&key, "", &self.poll("body").await?)
     }
-    async fn poll(&self, k: &str) -> Result<String> {
+    async fn poll(&mut self, k: &str) -> Result<String> {
         loop {
             let res = self.call("poll", json!({})).await?;
+            self.retry |= res["retry"] == true;
             if let Some(value) = res[k].as_str() {
                 return Ok(value.into());
             }
@@ -280,8 +313,37 @@ impl Cloud {
         self.call("offer", json!({"body":seal(&key,"",invite)?}))
             .await?;
         let body = self.poll("body").await?;
-        self.token = None;
+        if !self.retry {
+            self.token = None;
+        }
         Ok(body)
+    }
+    pub async fn turn(&self) -> Result<Turn> {
+        for _ in 0..36 {
+            let r = self.call("turn", json!({})).await?;
+            if r["waiting"] != true {
+                let turn: Turn = serde_json::from_value(r["turn"].clone())
+                    .map_err(|_| anyhow!("直连失败，中继不可用或已达用量限制"))?;
+                ensure!(
+                    !turn.username.is_empty() && !turn.credential.is_empty(),
+                    "直连失败，中继不可用或已达用量限制"
+                );
+                return Ok(turn);
+            }
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+        bail!("等待对方切换中继超时")
+    }
+    pub async fn relay_body(&mut self) -> Result<String> {
+        self.poll("body").await
+    }
+    pub async fn relay_send(&self, host: bool, body: String) -> Result<()> {
+        self.call(
+            if host { "relayOffer" } else { "relayAnswer" },
+            json!({"body":body}),
+        )
+        .await?;
+        Ok(())
     }
     pub async fn answer(&self, msg: &str) -> Result<()> {
         self.call("answer", json!({"body":msg})).await?;

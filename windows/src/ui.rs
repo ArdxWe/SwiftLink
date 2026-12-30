@@ -51,6 +51,7 @@ struct App {
     note: String,
     code: String,
     codec: String,
+    route: &'static str,
     control: bool,
     focused: bool,
     seq: u64,
@@ -175,9 +176,10 @@ impl App {
             rt: tokio::runtime::Runtime::new().unwrap(),
             link: None,
             page: Page::Home,
-            note: "就绪  ·  仅直连".into(),
+            note: "就绪  ·  优先直连".into(),
             code: String::new(),
             codec: String::new(),
+            route: "UDP 直连",
             control: false,
             focused: false,
             seq: 0,
@@ -264,13 +266,17 @@ impl App {
             text(
                 dc,
                 bounds(20, 0, w - 135, 51),
-                if self.focused {
-                    "正在控制   ·   Esc 释放键鼠"
-                } else if self.control {
-                    "已授权控制   ·   点击画面操作"
-                } else {
-                    "仅观看   ·   UDP 直连"
-                },
+                &format!(
+                    "{}   ·   {}",
+                    self.route,
+                    if self.focused {
+                        "正在控制   ·   Esc 释放键鼠"
+                    } else if self.control {
+                        "已授权控制   ·   点击画面操作"
+                    } else {
+                        "仅观看"
+                    }
+                ),
                 16,
                 WHITE,
                 false,
@@ -526,7 +532,15 @@ impl App {
         }
         match (self.page, id) {
             (Page::Home, 1) => {
-                MessageBoxW(self.hwnd,wide("请在共享端生成六位连接码，另一端在 3 分钟内输入。两端校验码一致后再授权。").as_ptr(),wide("连接帮助").as_ptr(), MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(
+                    self.hwnd,
+                    wide(
+                        "请在共享端生成六位连接码，另一端在 3 分钟内输入。两端校验码一致后再授权。",
+                    )
+                    .as_ptr(),
+                    wide("连接帮助").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
             }
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {
@@ -547,7 +561,12 @@ impl App {
                     self.code = code;
                     self.page = Page::Code;
                 }
+                Event::Relay => {
+                    self.route = "TURN 中继";
+                    self.note = "直连未成功，正在尝试 TURN 中继…".into();
+                }
                 Event::Connecting => {
+                    self.route = "UDP 直连";
                     self.page = Page::Wait;
                     self.note = "正在尝试 UDP 直连…".into();
                 }
@@ -565,7 +584,9 @@ impl App {
                     self.control = enabled;
                     self.focused = false;
                 }
-                Event::Codec(codec) => self.codec = format!("UDP 直连   ·   H.264   ·   {codec}"),
+                Event::Codec(codec) => {
+                    self.codec = format!("{}   ·   H.264   ·   {codec}", self.route)
+                }
                 Event::Done(reason) => {
                     self.stop();
                     self.note = reason;

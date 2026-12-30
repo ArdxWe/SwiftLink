@@ -18,6 +18,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     return RTCPeerConnectionFactory(
       encoderFactory: DesktopEncoder(), decoderFactory: DesktopDecoder())
   }()
+  let relay: Bool
   let host: Bool
   private var previousBytes = 0
   private var sessionBytes = 0
@@ -33,13 +34,32 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }
   var video: RTCVideoTrack? { pc.receivers.compactMap { $0.track as? RTCVideoTrack }.first }
   var closed = false
-  init(host: Bool, mode: Mode, stun: String = "") throws {
+  init(host: Bool, mode: Mode, stun: String = "", turn: TurnCredential? = nil) throws {
+    relay = turn != nil
     self.host = host
     let config = RTCConfiguration()
     config.sdpSemantics = .unifiedPlan
     config.bundlePolicy = .maxBundle
     config.tcpCandidatePolicy = .disabled
-    if !stun.isEmpty {
+    if let turn {
+      config.iceTransportPolicy = .relay
+      #if SWIFTLINK_RELAY_TEST && !SWIFTLINK_LIVE_RELAY
+      let urls = ["turn:127.0.0.1:13478?transport=udp"]
+      #else
+      let urls: [String]
+      if let endpoint = turn.endpoint {
+        urls = [try endpoint.url()]
+      } else if turn.provider == nil {
+        urls = ["turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:443?transport=udp",
+                "turns:turn.cloudflare.com:443?transport=tcp"]
+      } else {
+        throw LinkError("配对服务未返回中继地址")
+      }
+      #endif
+      config.iceServers = [RTCIceServer(urlStrings: urls, username: turn.username,
+                                         credential: turn.credential)]
+    } else if !stun.isEmpty {
       guard
         stun.range(of: "^stun:[A-Za-z0-9.-]+(:[0-9]{1,5})?$", options: .regularExpression) != nil
       else { throw LinkError("只接受 STUN 地址") }
@@ -96,21 +116,34 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       try Task.checkCancellation()
       if pc.iceGatheringState == .complete { break }
       let elapsed = ProcessInfo.processInfo.systemUptime - start
-      if elapsed >= 6 { break }
+      if elapsed >= (relay ? 10 : 6) { break }
       // A VPN or an unrelated interface may keep ICE running after a mapping
       // is ready. Allow a short window for additional interface candidates.
-      if mappedAt == nil, pc.localDescription?.sdp.contains(" typ srflx") == true {
+      if mappedAt == nil,
+        pc.localDescription?.sdp.contains(relay ? " typ relay" : " typ srflx") == true
+      {
         mappedAt = elapsed
       }
       if let mappedAt, elapsed - mappedAt >= 0.5 { break }
-      progress(elapsed / 6)
+      progress(elapsed / (relay ? 10 : 6))
       try await Task.sleep(nanoseconds: 100_000_000)
     }
     try Task.checkCancellation()
     guard let sdp = pc.localDescription?.sdp else { throw LinkError("无法获取网络地址") }
+    #if SWIFTLINK_RELAY_TEST
+    // Simulate unreachable direct candidates only in the loopback interop binary.
+    if !relay {
+      return sdp.replacingOccurrences(of: "a=candidate:[^\r\n]+",
+        with: "a=candidate:1 1 udp 1 127.0.0.1 9 typ host", options: .regularExpression)
+    }
+    #endif
+    if relay && !sdp.contains(" typ relay") { throw LinkError("未获得 TURN 中继地址") }
     return sdp
   }
   func remote(_ sdp: String) async throws {
+    #if SWIFTLINK_RELAY_TEST
+    let sdp = relay ? sdp : sdp.replacingOccurrences(of: "a=candidate:", with: "a=x-disabled:")
+    #endif
     try await pc.setRemoteDescription(
       RTCSessionDescription(type: host ? .answer : .offer, sdp: sdp))
   }
@@ -150,7 +183,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       for name in ["localCandidateId", "remoteCandidateId"] {
         guard let cid = pair.values[name] as? String, let c = all[cid],
           let kind = c.values["candidateType"] as? String,
-          ["host", "srflx", "prflx"].contains(kind),
+          (relay ? kind == "relay" : ["host", "srflx", "prflx"].contains(kind)),
           c.values["protocol"] as? String == "udp"
         else { throw LinkError("无法确认媒体传输路径，已断开") }
       }
@@ -164,7 +197,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     let increment = total >= previousBytes ? total - previousBytes : total
     sessionBytes += increment
     previousBytes = total
-    summary = String(format: "UDP 直连 · 总计 %.1f MB · %.0f ms RTT", Double(sessionBytes) / 1e6, rtt)
+    summary = (relay ? "TURN 中继" : "UDP 直连") + String(format: " · 总计 %.1f MB · %.0f ms RTT", Double(sessionBytes) / 1e6, rtt)
     if let stats = all.values.first(where: {
       $0.type == (host ? "outbound-rtp" : "inbound-rtp") && $0.values["frameWidth"] != nil
     }) {

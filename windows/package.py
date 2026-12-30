@@ -4,11 +4,13 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from hashlib import sha256
 import subprocess, json, sys
 here = Path(__file__).resolve().parent
-video, exe = map(Path, sys.argv[1:])
+video, exe = map(Path, sys.argv[1:3])
 if sha256(video.read_bytes()).hexdigest() != 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd':
     raise ValueError('Expected Gyan FFmpeg 9.1 essentials archive')
 packages = json.loads(subprocess.check_output(['cargo','metadata','--offline','--locked','--format-version','1','--filter-platform','x86_64-pc-windows-gnu'],cwd=here))['packages']
-out = here.parent/'dist'/'SwiftLink-Windows-x64.zip'
+version = next(p['version'] for p in packages if p['name'] == 'swiftlink-win')
+suffix = f'-{version}' if '--versioned' in sys.argv else ''
+out = here.parent / 'dist' / f'SwiftLink-Windows{suffix}-x64.zip'
 out.parent.mkdir(exist_ok=True)
 temp = out.with_suffix('.zip.tmp')
 with ZipFile(temp,'w',ZIP_DEFLATED,compresslevel=2,strict_timestamps=False) as z, ZipFile(video) as src:

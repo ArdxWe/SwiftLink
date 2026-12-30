@@ -1,12 +1,14 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod pair;
 mod peer;
+mod relay_config;
 mod session;
 mod video;
 #[derive(Debug)]
 enum Event {
     Code(String),
     Connecting,
+    Relay,
     Verify(String, bool),
     Sharing(bool),
     Watching(bool),

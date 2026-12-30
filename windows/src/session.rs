@@ -62,13 +62,18 @@ impl Grant {
         self.keys.apply(e)
     }
 }
-async fn pair(p: &Peer, cloud: &mut Cloud, code: Option<String>, ev: &Events) -> Result<String> {
+async fn pair(
+    p: &Peer,
+    cloud: &mut Cloud,
+    code: Option<String>,
+    ev: &Events,
+) -> Result<(String, Pair)> {
     if let Some(code) = code {
         let (q, offer) = Pair::accept(&cloud.join(&code).await?)?;
         p.set_remote(false, offer.clone()).await?;
         let answer = p.local(false).await?;
         cloud.answer(&q.pack(&answer, "answer")?).await?;
-        q.pin(&offer, &answer)
+        Ok((q.pin(&offer, &answer)?, q))
     } else {
         let mut q = Pair::new()?;
         let offer = p.local(true).await?;
@@ -76,8 +81,35 @@ async fn pair(p: &Peer, cloud: &mut Cloud, code: Option<String>, ev: &Events) ->
         ev.send(Event::Code(code))?;
         let answer = q.unpack(&cloud.exchange(&q.invite(&offer)?).await?, "answer")?;
         p.set_remote(true, answer.clone()).await?;
-        q.pin(&offer, &answer)
+        Ok((q.pin(&offer, &answer)?, q))
     }
+}
+async fn relay(
+    p: &mut Peer,
+    cloud: &mut Cloud,
+    mut q: Pair,
+    host: bool,
+    public: bool,
+) -> Result<String> {
+    p.pc.close().await?;
+    let credential = cloud.turn().await?;
+    *p = Peer::build(host, public, Some(credential)).await?;
+    q.relay = true;
+    let (offer, answer) = if host {
+        let offer = p.local(true).await?;
+        cloud.relay_send(true, q.pack(&offer, "offer")?).await?;
+        let answer = q.unpack(&cloud.relay_body().await?, "answer")?;
+        p.set_remote(true, answer.clone()).await?;
+        (offer, answer)
+    } else {
+        let offer = q.unpack(&cloud.relay_body().await?, "offer")?;
+        p.set_remote(false, offer.clone()).await?;
+        let answer = p.local(false).await?;
+        cloud.relay_send(false, q.pack(&answer, "answer")?).await?;
+        (offer, answer)
+    };
+    p.opened().await?;
+    q.pin(&offer, &answer)
 }
 pub async fn run(
     mut cloud: Cloud,
@@ -94,9 +126,14 @@ pub async fn run(
        biased;
        _=stop.changed()=>Ok(()),
        r=async{
-           let pin=timeout(Duration::from_secs(180),pair(&p,&mut cloud,code,&ev)).await.context("连接码已过期")??;
+           let (mut pin,q)=timeout(Duration::from_secs(180),pair(&p,&mut cloud,code,&ev)).await.context("连接码已过期")??;
            ev.send(Event::Connecting)?;
-           p.opened().await?;
+           if cloud.retry {
+               if !matches!(timeout(Duration::from_secs(12),p.opened()).await,Ok(Ok(()))) {
+                   ev.send(Event::Relay)?;
+                   pin=timeout(Duration::from_secs(65),relay(&mut p,&mut cloud,q,host,public)).await.context("TURN 中继超时")??;
+               }
+           } else { p.opened().await?; }
            ev.send(Event::Verify(pin,host))?;
            if !host{p.send(false,"switch-v1".into()).await?;}
            connected(&mut p,host,ev, &mut rx,frames,!public).await
@@ -130,7 +167,7 @@ async fn connected(
         tokio::select! {
          _=timer.tick()=>{
            ensure!((!host && video_started) || Instant::now()<deadline,"等待授权、首帧或心跳超时");
-           ensure!(!matches!(p.pc.connection_state(),State::Disconnected|State::Failed|State::Closed),"直连已断开");
+           ensure!(!matches!(p.pc.connection_state(),State::Disconnected|State::Failed|State::Closed),"连接已断开");
            if !host&&started{p.send(false,"alive".into()).await?;}
            count=0;
          }
