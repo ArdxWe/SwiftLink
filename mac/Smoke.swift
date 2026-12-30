@@ -46,7 +46,7 @@ private final class Counter: NSObject, RTCVideoRenderer {
       offer + "a=candidate:1 1 UDP 123 127.0.0.1 9000 typ relay\r\n", type: "offer"))
       == nil,
     (try? a.open(body, type: "answer")) == nil
-  else { throw LinkError("配对校验未拦截非法输入") }
+  else { throw LinkError("Validation failed to reject invalid SDP") }
   try await viewer.remote(offer)
   let answer = try b.seal(await viewer.local(), type: "answer")
   let sdp = try a.open(answer, type: "answer")
@@ -176,7 +176,7 @@ private final class MemoryStore: DeviceStore {
       myToken = hub.host
       return Reply(token: hub.host, code: hub.code, body: nil, key: nil, directOnly: nil)
     case "join":
-      guard fields["code"] == hub.code, hub.phase == 0 else { throw LinkError("连接码无效") }
+      guard fields["code"] == hub.code, hub.phase == 0 else { throw LinkError("Invalid code") }
       hub.guest = UUID().uuidString
       hub.guestKey = fields["key"] ?? ""
       hub.phase = 1
@@ -228,19 +228,19 @@ private final class MemoryStore: DeviceStore {
       if target.phase == .home { throw LinkError(target.status) }
       try await Task.sleep(nanoseconds: 100_000_000)
     }
-    throw LinkError("会话状态超时")
+    throw LinkError("Session state timeout")
   }
   let hub = MemoryHub()
   host.startCloud(host: true, service: MemoryCloud(hub))
   try await waitFor(host, .invitation)
   viewer.text = host.cloudCode ?? ""
-  guard viewer.validCode else { throw LinkError("连接码异常") }
+  guard viewer.validCode else { throw LinkError("Invalid code") }
   viewer.startCloud(host: false, service: MemoryCloud(hub))
   try await waitFor(host, .verify)
   try await waitFor(viewer, .verify)
   if initialControl { print("PASS six-digit code and automatic offer/answer") }
   guard host.pin == viewer.pin, host.pin.count == 6, host.peer?.screen?.stream == nil, !host.control
-  else { throw LinkError("授权前状态异常") }
+  else { throw LinkError("Unexpected pre-approval state") }
   guard RTCMTLNSVideoView.isMetalAvailable() else { throw LinkError("Metal unavailable") }
   func expect(_ label: String, _ condition: () -> Bool) async throws {
     for _ in 0..<100 {
@@ -419,7 +419,7 @@ private final class MemoryStore: DeviceStore {
     screen.send(frames[i % 8])
     try await Task.sleep(for: .milliseconds(17))
   }
-  guard counter.snapshot().0 > 0, first.stats.contains("UDP 直连"), second.stats.contains("UDP 直连")
+  guard counter.snapshot().0 > 0, first.stats.contains("Direct UDP"), second.stats.contains("Direct UDP")
   else { throw LinkError("cloud direct video") }
   print("PASS private Worker pairing, direct UDP video and consent")
 }

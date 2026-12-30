@@ -20,6 +20,10 @@ bin="$app/Contents/MacOS/SwiftLink"
 rtc="$app/Contents/Frameworks/WebRTC.framework"
 framework=WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework
 mkdir -p "$app/Contents/Frameworks" "$app/Contents/Resources"
+# Older staging directories may contain the previous local relay configuration.
+if test -f "$app/Contents/Resources/relay.json"; then
+  mv "$app/Contents/Resources/relay.json" target/release/legacy-relay.json
+fi
 unzip -p .cache/mac/M159.zip WebRTC.xcframework/LICENSE > "$app/Contents/Resources/WebRTC-LICENSE"
 ditto "target/native/$framework" "$rtc"
 lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
@@ -35,12 +39,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.swiftlink.desktop</string>
 <key>CFBundleExecutable</key><string>SwiftLink</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>11</string>
-<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>CFBundleVersion</key><string>16</string>
+<key>CFBundleShortVersionString</key><string>0.8.4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSBonjourServices</key><array><string>_swiftlink._tcp</string></array>
-<key>NSLocalNetworkUsageDescription</key><string>SwiftLink 需要在局域网内与配对的 Mac 建立 UDP 直连。</string>
-<key>NSScreenCaptureUsageDescription</key><string>确认共享后，SwiftLink 将主屏幕画面发送到配对设备。</string>
+<key>NSLocalNetworkUsageDescription</key><string>SwiftLink uses Local Network to discover and connect to paired Macs on your LAN.</string>
+<key>NSScreenCaptureUsageDescription</key><string>SwiftLink shares your main display after you approve a session.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

@@ -11,3 +11,9 @@ class_name = "Hub"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Hub"]
+
+# One node per session. Keep legacy=true only on the original Shanghai endpoint.
+[vars]
+TURN_NODES = [
+  { id = "shanghai-01", host = "42.192.103.110", port = 3478, enabled = true, legacy = true, secret = "COTURN_SECRET" }
+]

@@ -7,6 +7,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 async fn one(host: bool) -> Result<()> {
+    let mut relayed = false;
     let mut cmd = tokio::process::Command::new(std::env::var("MAC_PEER")?);
     cmd.kill_on_drop(true)
         .env_remove("ALL_PROXY")
@@ -59,7 +60,9 @@ async fn one(host: bool) -> Result<()> {
         tokio::select! {
             result=&mut task=>{result??;bail!("disconnected")}
             Some(e)=rx.recv()=>match e{
+                Event::Relay=>{eprintln!("Rust retrying via TURN");relayed=true},
                 Event::Verify(pin,_)=>{
+                    ensure!(relayed == (std::env::var("SWIFTLINK_TEST_RELAY").as_deref() == Ok("1")),"route mismatch");
                     let l=lines.next_line().await?.unwrap_or_default();
                     ensure!(l==format!("PIN {pin}"),"PIN mismatch or Mac error: {l}");
                     if host{actions.send(Action::Allow(false)).await?;}
@@ -78,8 +81,61 @@ async fn one(host: bool) -> Result<()> {
 #[tokio::test]
 #[ignore]
 async fn cross_test() -> Result<()> {
+    let _server = if std::env::var("SWIFTLINK_TEST_RELAY").as_deref() == Ok("1")
+        && std::env::var("SWIFTLINK_LIVE_RELAY").as_deref() != Ok("1")
+    {
+        Some(local_turn().await?)
+    } else {
+        None
+    };
     for host in [true, false] {
         timeout(Duration::from_secs(55), one(host)).await??;
     }
     Ok(())
+}
+
+// Only runs in the ignored cross-platform test. Both listener and allocations stay on loopback.
+async fn local_turn() -> Result<webrtc::turn::server::Server> {
+    use std::{net::SocketAddr, sync::Arc};
+    use webrtc::{
+        turn::{
+            auth::{AuthHandler, generate_auth_key},
+            relay::relay_static::RelayAddressGeneratorStatic,
+            server::{
+                Server,
+                config::{ConnConfig, ServerConfig},
+            },
+        },
+        util::vnet::net::Net,
+    };
+    struct Auth;
+    impl AuthHandler for Auth {
+        fn auth_handle(
+            &self,
+            user: &str,
+            realm: &str,
+            _: SocketAddr,
+        ) -> std::result::Result<Vec<u8>, webrtc::turn::Error> {
+            if user != "local" {
+                return Err(webrtc::turn::Error::ErrFakeErr);
+            }
+            Ok(generate_auth_key(user, realm, "loopback-only").to_vec())
+        }
+    }
+    let conn = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:13478").await?);
+    Ok(Server::new(ServerConfig {
+        conn_configs: vec![ConnConfig {
+            conn,
+            relay_addr_generator: Box::new(RelayAddressGeneratorStatic {
+                relay_address: "127.0.0.1".parse()?,
+                address: "127.0.0.1".into(),
+                net: Arc::new(Net::new(None)),
+            }),
+        }],
+        realm: "localhost".into(),
+        auth_handler: Arc::new(Auth),
+        channel_bind_timeout: Duration::ZERO,
+        alloc_close_notify: None,
+    })
+    .await?)
 }

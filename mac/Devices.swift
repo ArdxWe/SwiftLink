@@ -31,7 +31,7 @@ struct BindingOffer {
         .utf8)
   }
   func device(_ other: BindingOffer) throws -> TrustedDevice {
-    guard id != other.id, contribution != other.contribution else { throw LinkError("不能绑定本机") }
+    guard id != other.id, contribution != other.contribution else { throw LinkError("Cannot pair with this Mac") }
     let sorted = [self, other].sorted { $0.id.uuidString < $1.id.uuidString }
     let material = sorted[0].contribution + sorted[1].contribution
     let key = HKDF<SHA256>.deriveKey(
@@ -67,16 +67,16 @@ struct TrustedDevice: Identifiable, Codable {
   func seal(_ signal: DeviceSignal, from local: UUID) throws -> Data {
     let box = try AES.GCM.seal(
       JSONEncoder().encode(signal), using: key, authenticating: context(local, id))
-    guard let data = box.combined else { throw LinkError("无法加密连接请求") }
+    guard let data = box.combined else { throw LinkError("Failed to encrypt request") }
     return Data(local.uuidString.utf8) + data
   }
   func open(_ packet: Data, to local: UUID) throws -> DeviceSignal {
     guard packet.count > 36, packet.count <= 49152, packet.prefix(36) == Data(id.uuidString.utf8)
-    else { throw LinkError("无效设备") }
+    else { throw LinkError("Invalid device") }
     let box = try AES.GCM.SealedBox(combined: packet.dropFirst(36))
     let value = try AES.GCM.open(box, using: key, authenticating: context(id, local))
     let signal = try JSONDecoder().decode(DeviceSignal.self, from: value)
-    guard abs(signal.sent.timeIntervalSinceNow) < 45 else { throw LinkError("连接请求已过期") }
+    guard abs(signal.sent.timeIntervalSinceNow) < 45 else { throw LinkError("Connection request expired") }
     return signal
   }
 }
@@ -99,7 +99,7 @@ class DeviceStore {
     let status = SecItemCopyMatching(q as CFDictionary, &result)
     if status == errSecItemNotFound { return Book() }
     guard status == errSecSuccess, let data = result as? Data else {
-      throw LinkError("无法读取登录钥匙串，请解锁后重试")
+      throw LinkError("Unable to read login keychain")
     }
     return try JSONDecoder().decode(Book.self, from: data)
   }
@@ -107,7 +107,7 @@ class DeviceStore {
     if book.devices.isEmpty {
       let result = SecItemDelete(query as CFDictionary)
       guard result == errSecSuccess || result == errSecItemNotFound else {
-        throw LinkError("无法从钥匙串移除设备")
+        throw LinkError("Unable to remove device from keychain")
       }
       return
     }
@@ -116,10 +116,10 @@ class DeviceStore {
     if status == errSecItemNotFound {
       var item = query
       item[kSecValueData as String] = value[kSecValueData as String]
-      item[kSecAttrLabel as String] = "SwiftLink 已绑定设备"
+      item[kSecAttrLabel as String] = "SwiftLink Paired Devices"
       status = SecItemAdd(item as CFDictionary, nil)
     }
-    guard status == errSecSuccess else { throw LinkError("无法保存到登录钥匙串，请检查访问权限") }
+    guard status == errSecSuccess else { throw LinkError("Unable to save to login keychain") }
   }
 }
 
@@ -152,7 +152,7 @@ class DeviceStore {
     }
   }
   func save(_ device: TrustedDevice) throws {
-    guard loaded else { throw LinkError("请先解锁钥匙串并重新打开 SwiftLink") }
+    guard loaded else { throw LinkError("Unlock keychain and relaunch SwiftLink") }
     var next = book
     next.devices.removeAll { $0.id == device.id }
     next.devices.append(device)
@@ -173,7 +173,7 @@ class DeviceStore {
   }
   func send(_ value: DeviceSignal, to device: TrustedDevice) throws {
     guard loaded, book.devices.contains(where: { $0.id == device.id && $0.secret == device.secret })
-    else { throw LinkError("设备已解绑") }
+    else { throw LinkError("Device unpaired") }
     try discovery.send(device.seal(value, from: book.local), to: device.id)
   }
   private func accept(_ data: Data) {

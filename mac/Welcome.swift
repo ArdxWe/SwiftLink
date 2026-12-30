@@ -2,162 +2,299 @@ import SwiftUI
 
 struct LinkBackground: View {
   var body: some View {
-    LinearGradient(
-      colors: [.blue.opacity(0.08), .clear, .indigo.opacity(0.07)],
-      startPoint: .topLeading, endPoint: .bottomTrailing
-    )
-    .background(Color(nsColor: .windowBackgroundColor))
+    ZStack {
+      Color(nsColor: .windowBackgroundColor)
+      RadialGradient(
+        colors: [Color.accentColor.opacity(0.06), .clear],
+        center: .topLeading, startRadius: 20, endRadius: 520
+      )
+      RadialGradient(
+        colors: [Color.indigo.opacity(0.05), .clear],
+        center: .bottomTrailing, startRadius: 20, endRadius: 480
+      )
+    }
+    .ignoresSafeArea()
   }
 }
 
 struct LinkSurface: ViewModifier {
+  var radius: CGFloat = 20
   func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
     content
       .background(.background, in: shape)
-      .overlay(shape.stroke(.primary.opacity(0.07)))
-      .shadow(color: .black.opacity(0.06), radius: 18, y: 8)
+      .overlay(shape.stroke(.primary.opacity(0.08), lineWidth: 1))
+      .shadow(color: .black.opacity(0.05), radius: 20, y: 10)
   }
 }
 
-private struct Landscape: Shape {
-  let foreground: Bool
+struct BrandMark: View {
+  var size: CGFloat = 28
+  var body: some View {
+    let radius = size * 0.28
+    ZStack {
+      RoundedRectangle(cornerRadius: radius, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [Color(red: 0.16, green: 0.36, blue: 0.92), Color(red: 0.29, green: 0.24, blue: 0.84)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+          )
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .stroke(
+              LinearGradient(
+                colors: [.white.opacity(0.32), .clear],
+                startPoint: .top, endPoint: .bottom
+              ),
+              lineWidth: 1
+            )
+        )
+        .shadow(color: Color(red: 0.18, green: 0.32, blue: 0.88).opacity(0.26), radius: 6, y: 3)
+      BrandGlyph()
+        .stroke(.white, style: StrokeStyle(lineWidth: max(1.6, size * 0.072), lineCap: .round, lineJoin: .round))
+        .padding(size * 0.22)
+    }
+    .frame(width: size, height: size)
+  }
+}
+
+private struct BrandGlyph: Shape {
   func path(in r: CGRect) -> Path {
     var p = Path()
-    func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-      CGPoint(x: x * r.width, y: y * r.height)
-    }
-    p.move(to: point(0, foreground ? 0.84 : 0.42))
-    p.addCurve(
-      to: point(1, foreground ? 0.36 : 0.73),
-      control1: point(0.44, foreground ? 0.86 : 0.43),
-      control2: point(0.58, foreground ? 0.32 : 0.99))
-    p.addLine(to: point(1, 1))
-    p.addLine(to: point(0, 1))
-    p.closeSubpath()
+    let w = r.width, h = r.height
+    p.addRoundedRect(
+      in: CGRect(x: w * 0.04, y: h * 0.10, width: w * 0.62, height: h * 0.48),
+      cornerSize: CGSize(width: w * 0.12, height: w * 0.12))
+    p.addRoundedRect(
+      in: CGRect(x: w * 0.34, y: h * 0.42, width: w * 0.62, height: h * 0.48),
+      cornerSize: CGSize(width: w * 0.12, height: w * 0.12))
     return p
   }
 }
 
-private struct DisplayArt: View {
+private struct ActionMedallion: View {
   let host: Bool
   var body: some View {
     let accent =
-      host ? Color(red: 0.13, green: 0.35, blue: 0.87) : Color(red: 0.36, green: 0.22, blue: 0.81)
-    let sky = host ? Color(red: 0.35, green: 0.83, blue: 1) : Color(red: 1, green: 0.69, blue: 0.68)
+      host ? Color(red: 0.14, green: 0.39, blue: 0.94) : Color(red: 0.42, green: 0.27, blue: 0.88)
+    let secondary =
+      host ? Color(red: 0.06, green: 0.62, blue: 0.88) : Color(red: 0.62, green: 0.32, blue: 0.90)
     ZStack {
-      Ellipse().fill(accent.opacity(0.15)).frame(width: 110, height: 9).blur(radius: 5).offset(
-        y: 42)
-      Capsule().fill(.gray.gradient).frame(width: 36, height: 4).offset(y: 40)
-      Rectangle().fill(.gray.gradient).frame(width: 16, height: 11).offset(y: 33)
-      ZStack {
-        LinearGradient(colors: [sky, accent], startPoint: .topLeading, endPoint: .bottomTrailing)
-        Circle().fill(.white.opacity(0.85)).frame(width: 17, height: 17).offset(x: -22, y: -8)
-        Landscape(foreground: false).fill(.white.opacity(0.32))
-        Landscape(foreground: true).fill(accent.gradient)
+      RoundedRectangle(cornerRadius: 16, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [accent.opacity(0.13), secondary.opacity(0.06)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+          )
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .stroke(
+              LinearGradient(
+                colors: [accent.opacity(0.28), accent.opacity(0.08)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+              ),
+              lineWidth: 1
+            )
+        )
+      MonitorActionGlyph(host: host)
+        .stroke(
+          LinearGradient(colors: [accent, secondary], startPoint: .topLeading, endPoint: .bottomTrailing),
+          style: StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
+        )
+        .frame(width: 28, height: 28)
+    }
+    .frame(width: 56, height: 56)
+    .accessibilityHidden(true)
+  }
+}
+
+private struct MonitorActionGlyph: Shape {
+  let host: Bool
+  func path(in r: CGRect) -> Path {
+    var p = Path()
+    let w = r.width, h = r.height
+    p.addRoundedRect(
+      in: CGRect(x: w * 0.06, y: h * 0.10, width: w * 0.88, height: h * 0.62),
+      cornerSize: CGSize(width: w * 0.14, height: w * 0.14))
+    p.move(to: CGPoint(x: w * 0.34, y: h * 0.90))
+    p.addLine(to: CGPoint(x: w * 0.66, y: h * 0.90))
+    p.move(to: CGPoint(x: w * 0.50, y: h * 0.72))
+    p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.90))
+    if host {
+      p.move(to: CGPoint(x: w * 0.50, y: h * 0.54))
+      p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.27))
+      p.move(to: CGPoint(x: w * 0.37, y: h * 0.39))
+      p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.26))
+      p.addLine(to: CGPoint(x: w * 0.63, y: h * 0.39))
+    } else {
+      p.move(to: CGPoint(x: w * 0.33, y: h * 0.41))
+      p.addLine(to: CGPoint(x: w * 0.65, y: h * 0.41))
+      p.move(to: CGPoint(x: w * 0.53, y: h * 0.28))
+      p.addLine(to: CGPoint(x: w * 0.66, y: h * 0.41))
+      p.addLine(to: CGPoint(x: w * 0.53, y: h * 0.54))
+    }
+    return p
+  }
+}
+
+struct QualityPicker: View {
+  @Binding var mode: Mode
+  var body: some View {
+    HStack(spacing: 2) {
+      ForEach(Mode.allCases, id: \.rawValue) { item in
+        let selected = mode == item
+        Button {
+          withAnimation(.snappy(duration: 0.18)) { mode = item }
+        } label: {
+          HStack(spacing: 3) {
+            Text("\(item.rawValue)p")
+              .font(.system(size: 12, weight: selected ? .semibold : .medium))
+            Text("\(item.fps)")
+              .font(.system(size: 10, weight: .medium).monospacedDigit())
+              .foregroundStyle(selected ? .secondary : .tertiary)
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 5)
+          .foregroundStyle(selected ? .primary : .secondary)
+          .background(
+            selected
+              ? AnyShapeStyle(.background)
+              : AnyShapeStyle(.clear),
+            in: Capsule()
+          )
+          .shadow(color: selected ? .black.opacity(0.08) : .clear, radius: 3, y: 1)
+          .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("\(item.width)×\(item.rawValue) · \(item.fps) fps")
       }
-      .frame(width: 106, height: 64).clipShape(RoundedRectangle(cornerRadius: 6))
-      .padding(4).background(Color(white: 0.17), in: RoundedRectangle(cornerRadius: 10))
-      .shadow(color: accent.opacity(0.24), radius: 8, y: 4).offset(y: -7)
-      Image(systemName: host ? "arrow.up" : "cursorarrow")
-        .font(.system(size: 19, weight: .bold)).foregroundStyle(.white)
-        .frame(width: 36, height: 36).background(accent.gradient, in: Circle())
-        .overlay(Circle().stroke(.white, lineWidth: 2.5))
-        .shadow(color: accent.opacity(0.3), radius: 4, y: 3).offset(x: 49, y: 21)
-    }.frame(width: 150, height: 100).accessibilityHidden(true)
+    }
+    .padding(3)
+    .background(.primary.opacity(0.055), in: Capsule())
+    .overlay(Capsule().stroke(.primary.opacity(0.07), lineWidth: 1))
+    .accessibilityLabel("Stream Quality")
   }
 }
 
 private struct LinkButton: ButtonStyle {
   @Environment(\.isEnabled) private var enabled
   func makeBody(configuration: Configuration) -> some View {
-    configuration.label.font(.system(size: 14, weight: .semibold))
+    configuration.label
+      .font(.system(size: 13.5, weight: .semibold))
       .foregroundStyle(enabled ? Color.white : Color.secondary)
-      .frame(maxWidth: .infinity, minHeight: 40)
+      .frame(maxWidth: .infinity, minHeight: 38)
       .background(
-        enabled ? Color(red: 0.12, green: 0.36, blue: 0.87) : Color.secondary.opacity(0.13),
-        in: RoundedRectangle(cornerRadius: 11)
+        enabled
+          ? AnyShapeStyle(
+            LinearGradient(
+              colors: [Color(red: 0.15, green: 0.38, blue: 0.92), Color(red: 0.12, green: 0.33, blue: 0.85)],
+              startPoint: .top, endPoint: .bottom
+            ))
+          : AnyShapeStyle(Color.secondary.opacity(0.12)),
+        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
       )
-      .contentShape(Rectangle()).opacity(configuration.isPressed ? 0.75 : 1)
+      .contentShape(Rectangle())
+      .opacity(configuration.isPressed ? 0.8 : 1)
   }
 }
 
-struct Welcome<Settings: View>: View {
+struct Welcome: View {
   @ObservedObject var s: Session
-  let settings: Settings
   let start: (Bool) -> Void
   @FocusState private var focused: Bool
 
   var body: some View {
     GeometryReader { area in
       ScrollView {
-        VStack(spacing: 20) {
+        VStack(spacing: 22) {
           HStack(spacing: 10) {
-            Image(systemName: "link").font(.system(size: 17, weight: .bold))
-              .foregroundStyle(.white).frame(width: 32, height: 32)
-              .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 10))
-            Text("SwiftLink").font(.system(size: 23, weight: .bold, design: .rounded))
+            BrandMark(size: 30)
+            Text("SwiftLink")
+              .font(.system(size: 19, weight: .semibold, design: .rounded))
             Spacer()
-            Label("跨网配对", systemImage: "cloud")
-              .foregroundStyle(.secondary)
-            Divider().frame(height: 16).padding(.horizontal, 4)
-            settings
-          }.padding(.horizontal, 4)
+            QualityPicker(mode: $s.mode)
+          }
+          .padding(.horizontal, 2)
+
           HStack(spacing: 0) {
             side(host: true)
-            Divider()
+            Divider().padding(.vertical, 24)
             side(host: false)
-          }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 34)
-            .modifier(LinkSurface())
+          }
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.vertical, 36)
+          .modifier(LinkSurface())
+
           HStack(spacing: 7) {
-            Circle().fill(s.status.hasPrefix("就绪") ? Color.green : Color.secondary).frame(
-              width: 7, height: 7)
-            Text(s.status).textSelection(.enabled)
+            Circle()
+              .fill(s.status == "Ready" ? Color.green : Color.secondary)
+              .frame(width: 6, height: 6)
+            Text(s.status)
+              .font(.system(size: 12.5))
+              .foregroundStyle(.secondary)
+              .textSelection(.enabled)
             Spacer()
-            Label("每次共享都需本机确认", systemImage: "lock")
-          }.font(.callout).foregroundStyle(.secondary).padding(.horizontal, 5)
+          }
+          .padding(.horizontal, 6)
+
           DeviceList(devices: s.directory, connect: s.connect)
-        }.frame(maxWidth: 800).padding(.horizontal, 30).padding(.vertical, 24)
-          .frame(maxWidth: .infinity, minHeight: area.size.height)
+        }
+        .frame(maxWidth: 740)
+        .padding(.horizontal, 32)
+        .padding(.vertical, 26)
+        .frame(maxWidth: .infinity, minHeight: area.size.height)
       }
-    }.background(LinkBackground())
+    }
+    .background(LinkBackground())
   }
 
   private func side(host: Bool) -> some View {
     VStack(spacing: 0) {
-      DisplayArt(host: host)
-      Text(host ? "共享这台 Mac" : "控制另一台电脑")
-        .font(.system(size: 21, weight: .semibold)).padding(.top, 18)
-      Text(host ? "将连接码发给对方，核对后开始共享" : "输入对方提供的 6 位连接码")
-        .foregroundStyle(.secondary).padding(.top, 8)
-      HStack(spacing: 10) {
+      ActionMedallion(host: host)
+      Text(host ? "Share" : "Connect")
+        .font(.system(size: 19, weight: .semibold))
+        .padding(.top, 16)
+      Text(host ? "Host this Mac" : "Enter a 6-digit code")
+        .font(.system(size: 13))
+        .foregroundStyle(.secondary)
+        .padding(.top, 4)
+      HStack(spacing: 8) {
         if host {
           Button {
             start(true)
           } label: {
-            Label("生成连接码", systemImage: "plus")
+            Text("Generate Code")
           }
         } else {
-          TextField("6 位连接码", text: $s.text)
-            .textFieldStyle(.plain).focused($focused).multilineTextAlignment(.center)
+          TextField("000000", text: $s.text)
+            .textFieldStyle(.plain)
+            .focused($focused)
+            .multilineTextAlignment(.center)
             .font(.system(size: 15, weight: .medium, design: .monospaced))
-            .frame(height: 40).background(
-              .secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11)
-            )
+            .frame(height: 38)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
-              RoundedRectangle(cornerRadius: 11).stroke(
-                focused ? Color.blue : Color.secondary.opacity(0.25))
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(focused ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: focused ? 1.5 : 1)
             )
-            .contentShape(Rectangle()).onTapGesture { focused = true }
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
             .onSubmit { if s.validCode { start(false) } }
           Button {
             start(false)
           } label: {
-            Label("连接", systemImage: "arrow.right")
+            Text("Join")
           }
-          .frame(width: 92).disabled(!s.validCode)
+          .frame(width: 78)
+          .disabled(!s.validCode)
         }
-      }.buttonStyle(LinkButton()).padding(.top, 26)
-    }.frame(minWidth: 0, maxWidth: .infinity).padding(.horizontal, 32)
+      }
+      .buttonStyle(LinkButton())
+      .padding(.top, 24)
+    }
+    .frame(minWidth: 0, maxWidth: .infinity)
+    .padding(.horizontal, 34)
   }
 }

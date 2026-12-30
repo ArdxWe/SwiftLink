@@ -56,7 +56,7 @@ import Network
   }
   private func reportFailure() {
     stop()
-    failed?("局域网发现失败，请检查系统设置中的本地网络权限")
+    failed?("LAN discovery failed; check Local Network permission")
   }
   private func refresh(_ results: Set<NWBrowser.Result>) {
     guard browser != nil else { return }
@@ -72,9 +72,9 @@ import Network
   }
   func send(_ bytes: Data, to device: UUID) throws {
     guard allowed.contains(device), let endpoint = routes[device] else {
-      throw LinkError("设备不在局域网内，请确认对方已打开 SwiftLink")
+      throw LinkError("Device not found on LAN")
     }
-    guard bytes.count <= 49152 else { throw LinkError("连接信息过大") }
+    guard bytes.count <= 49152 else { throw LinkError("Signaling packet too large") }
     handle(NWConnection(to: endpoint, using: .tcp), send: bytes)
   }
   private func finish(_ id: UUID) {

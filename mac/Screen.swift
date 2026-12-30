@@ -26,7 +26,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     try Task.checkCancellation()
     let id = CGMainDisplayID()
     guard let display = content.displays.first(where: { $0.displayID == id }) else {
-      throw LinkError("没有找到主屏幕")
+      throw LinkError("Main display not found")
     }
     let filter = SCContentFilter(display: display, excludingWindows: [])
     let cfg = SCStreamConfiguration()

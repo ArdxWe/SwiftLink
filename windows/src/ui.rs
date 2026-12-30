@@ -15,11 +15,11 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const FRAME_READY: u32 = WM_APP + 1;
-const BLUE: u32 = 0xe95428;
-const INK: u32 = 0x382418;
-const MUTED: u32 = 0x866e5b;
-const RED: u32 = 0x4740ca;
-const BG: u32 = 0xfbf7f3;
+const BLUE: u32 = 0xeb6325;
+const INK: u32 = 0x261c17;
+const MUTED: u32 = 0x7c726b;
+const RED: u32 = 0x3b3be0;
+const BG: u32 = 0xf7f6f5;
 const WHITE: u32 = 0xffffff;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -51,6 +51,7 @@ struct App {
     note: String,
     code: String,
     codec: String,
+    route: &'static str,
     control: bool,
     focused: bool,
     seq: u64,
@@ -80,7 +81,7 @@ unsafe fn font(size: i32, bold: bool) -> HFONT {
         0,
         5,
         0,
-        wide("Microsoft YaHei UI").as_ptr(),
+        wide("Segoe UI").as_ptr(),
     )
 }
 unsafe fn fill(dc: HDC, r: RECT, c: u32) {
@@ -162,7 +163,7 @@ impl App {
         let f = font(21, true);
         SendMessageW(edit, WM_SETFONT, f as _, 1);
         SendMessageW(edit, EM_SETLIMITTEXT, 6, 0);
-        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("6 位连接码").as_ptr() as _);
+        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("000000").as_ptr() as _);
         let video = child(hwnd, "STATIC", WS_DISABLED, 11);
         let buttons =
             std::array::from_fn(|i| child(hwnd, "BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, i + 1));
@@ -175,9 +176,10 @@ impl App {
             rt: tokio::runtime::Runtime::new().unwrap(),
             link: None,
             page: Page::Home,
-            note: "就绪  ·  仅直连".into(),
+            note: "Ready".into(),
             code: String::new(),
             codec: String::new(),
+            route: "Direct UDP",
             control: false,
             focused: false,
             seq: 0,
@@ -211,35 +213,34 @@ impl App {
         }
         match self.page {
             Page::Home => {
-                self.button(1, "连接帮助", bounds(x + 232, y - 204, 116, 36));
-                self.button(2, "＋  生成连接码", bounds(x - 313, y + 72, 274, 43));
+                self.button(2, "Generate Code", bounds(x - 313, y + 72, 274, 43));
                 place(self.edit, bounds(x + 41, y + 79, 156, 30));
-                self.button(3, "连接  →", bounds(x + 215, y + 72, 98, 43));
+                self.button(3, "Join", bounds(x + 215, y + 72, 98, 43));
             }
             Page::View => {
-                self.button(5, "断开", bounds(w - 100, 9, 86, 34));
+                self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
                 self.position_video();
             }
             _ => {
                 self.button(
                     5,
                     if self.page == Page::Wait || self.page == Page::Code {
-                        "取消"
+                        "Cancel"
                     } else {
-                        "断开"
+                        "Disconnect"
                     },
                     bounds(x - 60, y + 143, 120, 38),
                 );
                 if self.page == Page::Verify(true) {
-                    self.button(2, "仅共享画面", bounds(x - 205, y + 63, 177, 44));
-                    self.button(3, "共享并允许控制", bounds(x - 12, y + 63, 217, 44));
+                    self.button(2, "View Only", bounds(x - 205, y + 63, 177, 44));
+                    self.button(3, "Allow Control", bounds(x - 12, y + 63, 217, 44));
                 } else if self.page == Page::Share {
                     self.button(
                         4,
                         if self.control {
-                            "收回控制"
+                            "Revoke Control"
                         } else {
-                            "允许控制"
+                            "Allow Control"
                         },
                         bounds(x - 100, y + 53, 200, 44),
                     );
@@ -263,15 +264,19 @@ impl App {
         if self.page == Page::View {
             text(
                 dc,
-                bounds(20, 0, w - 135, 51),
-                if self.focused {
-                    "正在控制   ·   Esc 释放键鼠"
-                } else if self.control {
-                    "已授权控制   ·   点击画面操作"
-                } else {
-                    "仅观看   ·   UDP 直连"
-                },
-                16,
+                bounds(20, 0, w - 145, 51),
+                &format!(
+                    "{}   ·   {}",
+                    self.route,
+                    if self.focused {
+                        "Controlling   ·   Esc to release"
+                    } else if self.control {
+                        "Control enabled   ·   Click to interact"
+                    } else {
+                        "View only"
+                    }
+                ),
+                15,
                 WHITE,
                 false,
                 true,
@@ -280,8 +285,8 @@ impl App {
                 text(
                     dc,
                     bounds(0, y - 20, w, 40),
-                    "正在等待首帧…",
-                    18,
+                    "Waiting for video…",
+                    16,
                     WHITE,
                     true,
                     false,
@@ -289,81 +294,68 @@ impl App {
             }
             return;
         }
-        rounded(dc, bounds(x - 348, y - 201, 32, 32), BLUE, 15);
+        rounded(dc, bounds(x - 348, y - 201, 32, 32), BLUE, 14);
         text(
             dc,
             bounds(x - 348, y - 202, 32, 32),
             "S",
-            21,
+            19,
             WHITE,
             true,
             true,
         );
         text(
             dc,
-            bounds(x - 305, y - 206, 200, 42),
+            bounds(x - 305, y - 205, 200, 40),
             "SwiftLink",
-            25,
+            22,
             INK,
             false,
             true,
         );
         if self.page == Page::Home {
-            text(
-                dc,
-                bounds(x + 122, y - 202, 105, 32),
-                "跨网配对",
-                14,
-                MUTED,
-                true,
-                false,
-            );
-            rounded(dc, bounds(x - 350, y - 145, 700, 296), WHITE, 36);
+            rounded(dc, bounds(x - 350, y - 145, 700, 296), WHITE, 32);
             fill(dc, bounds(x, y - 109, 1, 220), BG);
-            for (cx, accent, shade, symbol, title, caption) in [
+            for (cx, accent, tint, symbol, title, caption) in [
                 (
                     x - 176,
                     BLUE,
-                    0xffede1,
+                    0xfceee6,
                     "↑",
-                    "共享这台电脑",
-                    "核对校验码后，由你决定是否共享",
+                    "Share",
+                    "Host this PC",
                 ),
                 (
                     x + 176,
-                    0xca4d79,
-                    0xffebef,
-                    "↖",
-                    "控制另一台电脑",
-                    "输入对方生成的一次性连接码",
+                    0xd9466d,
+                    0xf9edf3,
+                    "→",
+                    "Connect",
+                    "Enter a 6-digit code",
                 ),
             ] {
-                rounded(dc, bounds(cx - 50, y - 108, 100, 65), INK, 13);
-                rounded(dc, bounds(cx - 46, y - 104, 92, 57), shade, 8);
-                fill(dc, bounds(cx - 6, y - 43, 12, 9), INK);
-                rounded(dc, bounds(cx - 19, y - 35, 38, 4), INK, 4);
-                rounded(dc, bounds(cx + 22, y - 72, 40, 40), accent, 40);
+                rounded(dc, bounds(cx - 28, y - 96, 56, 56), tint, 24);
                 text(
                     dc,
-                    bounds(cx + 22, y - 74, 40, 40),
+                    bounds(cx - 28, y - 98, 56, 56),
                     symbol,
-                    23,
-                    WHITE,
+                    24,
+                    accent,
                     true,
                     true,
                 );
                 text(
                     dc,
-                    bounds(cx - 169, y - 14, 338, 36),
+                    bounds(cx - 169, y - 20, 338, 34),
                     title,
-                    22,
+                    21,
                     INK,
                     true,
                     true,
                 );
                 text(
                     dc,
-                    bounds(cx - 169, y + 24, 338, 28),
+                    bounds(cx - 169, y + 16, 338, 26),
                     caption,
                     14,
                     MUTED,
@@ -371,7 +363,7 @@ impl App {
                     false,
                 );
             }
-            fill(dc, bounds(x + 42, y + 113, 154, 2), 0xe8ded6);
+            fill(dc, bounds(x + 42, y + 113, 154, 2), 0xe6e1dc);
             text(
                 dc,
                 bounds(x - 344, y + 164, 690, 34),
@@ -386,29 +378,29 @@ impl App {
         rounded(dc, bounds(x - 350, y - 144, 700, 271), WHITE, 38);
         let (title, main, sub) = match self.page {
             Page::Verify(host) => (
-                "请核对两端校验码",
+                "Verify PIN",
                 self.code.as_str(),
                 if host {
-                    "号码一致后再授权。允许控制会开放本机键鼠。"
+                    "Confirm both screens show the same PIN."
                 } else {
-                    "请让对方核对号码并确认共享。号码不同请断开。"
+                    "Waiting for host approval…"
                 },
             ),
             Page::Code => (
-                "一次性连接码",
+                "Pairing Code",
                 self.code.as_str(),
-                "请在另一台设备输入此码，3 分钟内有效。",
+                "One-time · Expires in 3 min",
             ),
             Page::Share => (
-                "主屏共享中",
+                "Sharing",
                 if self.control {
-                    "对方可控制键鼠"
+                    "Control Active"
                 } else {
-                    "仅共享画面"
+                    "View Only"
                 },
                 self.codec.as_str(),
             ),
-            _ => ("SwiftLink", "正在建立连接", &self.note[..]),
+            _ => ("SwiftLink", "Connecting", &self.note[..]),
         };
         text(
             dc,
@@ -465,7 +457,7 @@ impl App {
         self.last = None;
         self.codec.clear();
         self.code.clear();
-        self.note = "连接已结束".into();
+        self.note = "Disconnected".into();
         ReleaseCapture();
         SetWindowTextW(self.edit, wide("").as_ptr());
         self.layout();
@@ -475,13 +467,13 @@ impl App {
             let c = label(self.edit);
             anyhow::ensure!(
                 c.len() == 6 && c.bytes().all(|x| x.is_ascii_digit()),
-                "请输入 6 位连接码"
+                "Enter a 6-digit code"
             );
             Some(c)
         } else {
             anyhow::ensure!(
                 GetSystemMetrics(SM_CMONITORS) == 1,
-                "共享前请只保留一台显示器"
+                "Single display required for sharing"
             );
             None
         };
@@ -507,14 +499,14 @@ impl App {
             frames,
         });
         self.page = Page::Wait;
-        self.note = "正在联系配对服务…".into();
+        self.note = "Connecting to signaling…".into();
         self.layout();
         self.rt.spawn(async move {
             let res = session::run(cloud, code, tx.clone(), rx, send, signal, true).await;
             let _ = tx.send(Event::Done(
                 res.err()
                     .map(|e| e.to_string())
-                    .unwrap_or_else(|| "连接已结束".into()),
+                    .unwrap_or_else(|| "Disconnected".into()),
             ));
         });
         Ok(())
@@ -525,13 +517,10 @@ impl App {
             return Ok(());
         }
         match (self.page, id) {
-            (Page::Home, 1) => {
-                MessageBoxW(self.hwnd,wide("请在共享端生成六位连接码，另一端在 3 分钟内输入。两端校验码一致后再授权。").as_ptr(),wide("连接帮助").as_ptr(), MB_OK | MB_ICONINFORMATION);
-            }
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {
                 let allow = if id == 4 { !self.control } else { id == 3 };
-                if allow && MessageBoxW(self.hwnd,wide("对方将看到主屏并能操作键盘和鼠标。请确认已核对校验码，且对方值得信任。").as_ptr(),wide("允许远程控制这台电脑？").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return Ok(())}
+                if allow && MessageBoxW(self.hwnd,wide("The remote peer will see your main display and control keyboard & mouse. Confirm the PIN matches.").as_ptr(),wide("Allow remote control?").as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES{return Ok(())}
                 if let Some(link) = &self.link {
                     let _ = link.actions.try_send(Action::Allow(allow));
                 }
@@ -547,9 +536,14 @@ impl App {
                     self.code = code;
                     self.page = Page::Code;
                 }
+                Event::Relay => {
+                    self.route = "TURN Relay";
+                    self.note = "Direct failed, trying TURN relay…".into();
+                }
                 Event::Connecting => {
+                    self.route = "Direct UDP";
                     self.page = Page::Wait;
-                    self.note = "正在尝试 UDP 直连…".into();
+                    self.note = "Trying direct UDP…".into();
                 }
                 Event::Verify(pin, host) => {
                     self.code = pin;
@@ -565,7 +559,9 @@ impl App {
                     self.control = enabled;
                     self.focused = false;
                 }
-                Event::Codec(codec) => self.codec = format!("UDP 直连   ·   H.264   ·   {codec}"),
+                Event::Codec(codec) => {
+                    self.codec = format!("{}   ·   H.264   ·   {codec}", self.route)
+                }
                 Event::Done(reason) => {
                     self.stop();
                     self.note = reason;
@@ -782,7 +778,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 item.hDC,
                 item.rcItem,
                 if white {
-                    if item.CtlID == 5 && item.rcItem.right < 100 {
+                    if item.CtlID == 5 && item.rcItem.right <= 100 {
                         0x201910
                     } else {
                         BG

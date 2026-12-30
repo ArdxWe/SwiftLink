@@ -16,6 +16,7 @@ use webrtc::{
     interceptor::registry::Registry,
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
+        peer_connection_state::RTCPeerConnectionState,
         sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::{
@@ -26,6 +27,7 @@ use webrtc::{
     },
 };
 pub struct Peer {
+    relay: bool,
     pub pc: Arc<RTCPeerConnection>,
     pub ctrl: Arc<RTCDataChannel>,
     pub motion: Arc<RTCDataChannel>,
@@ -45,6 +47,9 @@ fn codec(profile: &str) -> RTCRtpCodecCapability {
 }
 impl Peer {
     pub async fn new(host: bool, public: bool) -> Result<Self> {
+        Self::build(host, public, None).await
+    }
+    pub async fn build(host: bool, public: bool, turn: Option<crate::pair::Turn>) -> Result<Self> {
         let mut m = MediaEngine::default();
         for (pt, profile) in [(102, "42e033"), (104, "640c33")] {
             m.register_codec(
@@ -65,8 +70,32 @@ impl Peer {
             .with_interceptor_registry(registry)
             .with_setting_engine(settings)
             .build();
+        let relay = turn.is_some();
         let mut config = RTCConfiguration::default();
-        if public {
+        if let Some(turn) = turn {
+            config.ice_transport_policy =
+                webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy::Relay;
+            let urls = if let Some(endpoint) = &turn.endpoint {
+                vec![endpoint.url()?]
+            } else {
+                ensure!(turn.provider.is_none(), "Relay address missing");
+                vec![
+                    "turn:turn.cloudflare.com:3478?transport=udp".to_owned(),
+                    "turn:turn.cloudflare.com:443?transport=udp".to_owned(),
+                ]
+            };
+            #[cfg(test)]
+            let urls = if !public && turn.endpoint.is_none() {
+                vec!["turn:127.0.0.1:13478?transport=udp".to_owned()]
+            } else {
+                urls
+            };
+            config.ice_servers.push(RTCIceServer {
+                urls,
+                username: turn.username,
+                credential: turn.credential,
+            });
+        } else if public {
             config.ice_servers.push(RTCIceServer {
                 urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
                 ..Default::default()
@@ -128,6 +157,7 @@ impl Peer {
             }));
         }
         Ok(Self {
+            relay,
             pc,
             ctrl,
             motion,
@@ -144,13 +174,19 @@ impl Peer {
         };
         let mut gathered = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(desc).await?;
-        let _ = tokio::time::timeout(Duration::from_secs(6), gathered.recv()).await;
-        Ok(self
+        let _ = tokio::time::timeout(
+            Duration::from_secs(if self.relay { 10 } else { 6 }),
+            gathered.recv(),
+        )
+        .await;
+        let sdp = self
             .pc
             .local_description()
             .await
-            .ok_or_else(|| anyhow!("无法获取直连地址"))?
-            .sdp)
+            .ok_or_else(|| anyhow!("Failed to gather network addresses"))?
+            .sdp;
+        ensure!(!self.relay || sdp.contains(" typ relay"), "Failed to allocate TURN relay");
+        Ok(sdp)
     }
     pub async fn set_remote(&self, host: bool, s: String) -> Result<()> {
         let desc = if host {
@@ -168,13 +204,20 @@ impl Peer {
             {
                 return Ok(());
             }
+            ensure!(
+                !matches!(
+                    self.pc.connection_state(),
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                ),
+                "Connection closed"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await
         }
-        Err(anyhow!("无法建立 UDP 直连，请尝试其他网络"))
+        Err(anyhow!("Connection timed out"))
     }
     pub async fn send(&self, moving: bool, data: Bytes) -> Result<()> {
         let ch = if moving { &self.motion } else { &self.ctrl };
-        ensure!(ch.ready_state() == RTCDataChannelState::Open, "连接已断开");
+        ensure!(ch.ready_state() == RTCDataChannelState::Open, "Connection closed");
         if !moving || ch.buffered_amount().await < 4096 {
             ch.send(&data).await?;
         }

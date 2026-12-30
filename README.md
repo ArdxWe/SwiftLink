@@ -1,71 +1,50 @@
-# SwiftLink · Mac 与 Windows 原生客户端
+# SwiftLink
 
-[Windows x64 测试版与构建说明](windows/README.md) · 支持与 Mac 直接使用六位连接码配对，无需注册或导入配置。
+Native remote desktop for **macOS (14+, Universal)** and **Windows (x64)** built on WebRTC—no browser, account, or manual config required. Prefers direct UDP peer-to-peer and automatically falls back to TURN relay when direct connections fail. Every session requires local user confirmation.
 
-## 目录导航
+[Architecture & Design](docs/design.md) · [Architecture Diagram](docs/architecture.png) · [Windows Guide](windows/README.md) · [Signaling & TURN Setup](cloud/README.md)
 
-| 目录 | 内容 |
+## Quick Start
+
+1. **Share**: Open SwiftLink and click **Generate Code** to get a one-time 6-digit code (valid for 3 minutes).
+2. **Connect**: On the controller, enter the 6-digit code and click **Connect**.
+3. **Verify & Approve**: Compare the 6-digit verification PIN on both screens over a trusted channel, then approve **View Only** or **Allow Control** on the host.
+4. **Control**: Click the remote view to send input, press `Esc` to release focus, and click **Disconnect** (or `⇧⌘.` on macOS) to end.
+
+> **macOS permissions**: Grant **Screen Recording**, **Accessibility** (required for remote input; single display only), and **Local Network** (macOS 15+) when prompted.
+
+## Automatic TURN Relay
+
+- Requires **macOS 0.8.4+** and **Windows 0.3.3+** on both ends.
+- Sessions try direct UDP for ~12 seconds, then automatically switch to a relay-only WebRTC connection with one-hour ephemeral credentials.
+- Supports self-hosted **coturn** nodes (managed in [`cloud/wrangler.toml`](cloud/wrangler.toml) under `TURN_NODES`, gated by an Ed25519 device key on a registered Mac) or **Cloudflare TURN**. See [cloud/README.md](cloud/README.md#turn) for deployment details.
+- **LAN Trusted Devices** (macOS 0.3.0+): Bind two Macs once during a session to reconnect directly over LAN via Bonjour without a code or cloud signaling.
+
+## Repository Layout
+
+| Path | Description |
 | --- | --- |
-| `mac/` | SwiftUI 客户端和 WebRTC 连接 |
-| `windows/` | Rust Windows 客户端、打包工具和跨端测试 |
-| `src/` | Rust 进程内键鼠控制 |
-| `cloud/` | Cloudflare 配对服务和部署工具 |
-| `scripts/`、`docs/` | 构建和清理脚本、架构与设计文档 |
-| `dist/` | 当前安装包，Mac 通用版为 `SwiftLink-macOS-universal.zip`，Windows 版为 `SwiftLink-Windows-x64.zip` |
-| `archive/` | 本地旧版、预览和停用的测试 |
-| `.cache/` | 可复用的 WebRTC、Zig 和 FFmpeg 下载 |
-| `target/`、`windows/target/` | 编译及测试中间文件 |
+| `mac/` | SwiftUI macOS app and native WebRTC client |
+| `windows/` | Rust Win32 client, packaging scripts, and cross-platform interop tests |
+| `src/` | Rust in-process keyboard/mouse input library |
+| `cloud/` | Cloudflare Worker signaling service, TURN issuance, and coturn setup |
+| `scripts/`, `docs/` | Build/packaging scripts and architecture docs |
 
-根目录的 `SwiftLink.app` 是本机免配置版本。旧的本机副本归档在 `archive/pre-pair/`。构建 Mac 版会生成 `target/release/SwiftLink.app`，保留本机副本。运行 `sh scripts/clean.sh` 清理两个构建目录，保留已安装应用、安装包和下载缓存。清理后需要重新构建才能运行本地自测。
+## Build & Test
 
-## Mac 原生版
-
-适用于 **Intel 和 Apple Silicon Mac，macOS 14 或更高版本**。两端使用同一份通用安装包，可以混用两种芯片。应用使用原生 WebRTC 建立点对点 UDP 连接，无浏览器依赖。云端仅用于配对和地址发现，画面和键鼠数据由两台 Mac 直接传输。需要被控端现场确认。
-
-[查看架构和验证计划](docs/design.md) · [查看架构图](docs/architecture.png)
-
-## 免配置连接码
-
-两端都需要升级到 Mac 0.7.0 或 Windows 0.2.0 及以上版本。旧的私人配对接口已停用。打开应用，完成系统权限授权即可配对。
-
-共享端点击「生成连接码」。控制端输入一次 6 位数字并连接。连接码限一次，最长 3 分钟。核对双方校验码后，共享端决定允许控制或仅共享。仍需现场确认，不支持无人值守。请在公司允许远程访问的前提下使用。
-
-仅支持 UDP 直连。直连失败时请更换网络后重新配对。顶部展示当前路径、往返延迟和累计双向传输量。新版仍使用临时签名，若权限页面和系统设置不一致，请为新版重新授权。
-
-## 我的设备 · 局域网一键重连
-
-两端先退出旧版。使用同一份直连版安装包。绑定功能要求两端均为 0.3.0 或更高版本。
-
-1. 首次按下方步骤连接，确认对方身份后开始共享。任一端点窗口顶部的「绑定设备」，另一端点「同意绑定」。两端都显示设备名称后，绑定完成。
-2. 下次让两台 Mac 处于同一局域网并打开 SwiftLink。在「我的设备」里找到对方，点「连接」。共享端确认允许控制或仅观看。无需输入连接码，也无需经过云端配对服务。
-3. 设备旁的「…」可以解除绑定。本机删除凭据后，双方无法再用这次绑定发起连接。对方的列表如仍有旧记录，可在对方电脑上移除。
-
-绑定由双方明确确认，配对凭据保存在本机登录钥匙串。没有开启无人值守。授权本地网络后，Bonjour 才能发现对端。若显示「未发现」，请检查应用是否运行、网络是否隔离或禁止 Bonjour、两台电脑的系统时间是否准确。
-
-## 启动和连接
-
-1. 双击 `SwiftLink.app`。如果收到的是 ZIP，请先解压到没有同名应用的目录。系统自动选择当前芯片的原生版本。当前为本地临时签名的开发版，未做 Apple 开发者签名或公证。其他 Mac 如受系统限制，建议在该机从源码构建。
-2. 两端启动时都必须开启「屏幕录制」和「辅助功能」，macOS 15 及以上还需允许「本地网络」。按引导为当前运行的 SwiftLink 授权，返回应用后自动检查。如未生效，点「重新检查」或按系统提示退出并重新打开。应用通过 Bonjour 查找自己的临时服务来验证本地网络，若检查失败请确认网络可用。键鼠控制仍要求共享端只有一个显示器。
-3. 共享端默认使用 2560×1440、60 fps 档位，实际分辨率按屏幕等比缩放。带宽或设备性能受限时可在右上角齿轮菜单中切换 1080p 或 720p。共享端点击「生成连接码」，控制端输入 6 位连接码发起连接。双方通过电话等独立可信渠道核对六位校验码，不一致立即断开。
-4. 在共享端核对校验码后，默认主按钮是「号码一致，允许控制并共享主屏」。仅对可信的人使用，授权会开放整台电脑的操作权限。也可选「仅共享主屏」。两端使用 0.2.3 及以上版本时，共享端随时可以收回或重新允许控制，无需重连。系统权限未开时可点击「打开辅助功能设置」，开启后返回应用确认。控制端点击画面开始操作，Esc 释放焦点。部分组合键由本机拦截，暂不支持完整输入法映射。
-5. 任一端点击「断开」结束。应用在前台时也可按 ⇧⌘. 断开。锁屏、休眠或心跳超时结束会话。同一局域网内已绑定的设备可以直接重连，其他情况需要重新配对。
-
-## 构建和自测
-
-构建需要 Mac、Swift 6.1 工具链和 macOS 15 SDK、支持 2024 版的 Rust 工具链，以及两个 macOS 编译目标。首次构建会下载固定版本的原生框架并校验 SHA-256。WebRTC 许可证随应用打包。
+Requires macOS with Swift 6.1 / macOS 15 SDK and Rust (2024 edition):
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 sh scripts/package-mac.sh
+
+# Signaling & Worker tests
 (cd cloud && npm ci && node test.mjs ../target/release/SwiftLink.app/Contents/MacOS/SwiftLink)
+
+# Rust checks & macOS smoke test
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ./target/release/SwiftLink.app/Contents/MacOS/SwiftLink --smoke
-./target/release/SwiftLink.app/Contents/MacOS/SwiftLink --smoke --2k
 ```
 
-发布构建使用 Swift `-O`、全模块优化和完整 LLVM 链接时优化。Rust 使用 `opt-level = 3`、完整 LTO 和单编译单元。打包时检查应用主程序和 WebRTC 框架均包含 arm64 与 x86_64。运行自测时使用当前 Mac 的架构，在同一进程内建立两端连接，禁用 STUN，使用合成滚动画面。检查配对、双方绑定、凭据重载、Bonjour 发现、免复制重连、解绑、授权前状态、UDP 路径、数据通道、Metal 视图和断开。测试用内存存储模拟钥匙串。预热约 2 秒，再统计约 10 秒解码回调。测试不采集真实屏幕、不发送真实键鼠操作，结果不代表物理显示帧率或跨网延迟。
-
-## 网络
-
-云连接码使用 Cloudflare STUN 探测公网映射。配对双方可以获知对方的网络地址。严格 NAT、UDP 限制或局域网隔离可能使直连失败。
+Use `sh scripts/clean.sh` to remove build artifacts while keeping caches and release archives.
