@@ -27,8 +27,8 @@ python3 windows/package.py .cache/windows/ffmpeg-9.1.zip windows/target/x86_64-p
 
 ## 数据路径与测试
 
-- Windows 共享端依次尝试桌面复制 API 和 H.264 NVENC、QSV、AMF 硬件编码。NVENC 直接接收 D3D11 画面，其余两条路径包含回读与转换。硬件启动失败时改用 GDI 和 x264。硬件目标为 60 fps，软件目标为 30 fps。编码启动后若采集异常则结束共享。
-- 播放端自动尝试硬件解码。解码后的 BGRA 帧经本机管道传递，循环复用缓冲区，窗口仅呈现最新帧。Direct3D 11 不可用时改用 GDI。当前并非全程零拷贝。
+- Windows 共享端依次尝试桌面复制 API 和 H.264 NVENC、QSV、AMF 硬件编码，优先走 D3D11 显存管线（含超高分辨率 GPU 缩放与 QSV 硬件映射），驱动不支持时自动回退至回读转换或 GDI + x264。硬件目标为 60 fps，软件目标为 30 fps，按直连/TURN 中继调整码率与分辨率上限，每个关键帧附带 SPS/PPS。编码启动后若采集异常则结束共享。
+- 播放端自动尝试硬件解码，经 YUV4MPEG2 (`yuv420p`) 管道传递并循环复用缓冲区，由 Direct3D 11 `ID3D11VideoProcessor` 在 GPU 完成 NV12→BGRA 色彩空间转换与呈现（窗口仅呈现最新帧）。Direct3D 11 不可用时自动回退至软件色彩转换 + GDI。
 - macOS 安装 FFmpeg 并在项目根目录完成 Mac 构建、在 cloud 目录执行 npm ci 后，可在 windows 目录运行 `cargo test --locked` 和 `bash tests/interop.sh`。后者启用本机临时配对服务，以合成画面分别验证两个传输方向。不会访问真实桌面。需要本机网络权限。
 - 发布前仍需在 Windows 10/11 上测试实际驱动、键鼠控制、撤销、锁屏停止、跨网延迟及系统缩放，合成画面测试不代表实际帧率。
 

@@ -191,7 +191,7 @@ async fn connected(
            Some(Action::Allow(enabled)) if host=>{
                if !started{
                    started=true;deadline=Instant::now()+Duration::from_secs(6);
-                   tasks.spawn(video::capture(p.screen.clone(),ev.clone(),!synthetic));
+                   tasks.spawn(video::capture(p.screen.clone(),ev.clone(),!synthetic,p.relay));
                }
                #[cfg(windows)]
                ensure!(!enabled || input::ready(),"Remote input unavailable");
