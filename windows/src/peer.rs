@@ -20,14 +20,15 @@ use webrtc::{
         sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::{
-        RTCRtpTransceiverInit, rtp_codec::*, rtp_transceiver_direction::RTCRtpTransceiverDirection,
+        RTCPFeedback, RTCRtpTransceiverInit, rtp_codec::*,
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
     track::{
         track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
     },
 };
 pub struct Peer {
-    relay: bool,
+    pub relay: bool,
     pub pc: Arc<RTCPeerConnection>,
     pub ctrl: Arc<RTCDataChannel>,
     pub motion: Arc<RTCDataChannel>,
@@ -42,6 +43,28 @@ fn codec(profile: &str) -> RTCRtpCodecCapability {
         sdp_fmtp_line: format!(
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"
         ),
+        rtcp_feedback: vec![
+            RTCPFeedback {
+                typ: "goog-remb".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "transport-cc".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "ccm".into(),
+                parameter: "fir".into(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
+        ],
         ..Default::default()
     }
 }

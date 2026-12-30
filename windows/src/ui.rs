@@ -58,6 +58,7 @@ struct App {
     area: RECT,
     renderer: Option<Renderer>,
     software: bool,
+    bgra: Vec<u8>,
     last: Option<Arc<Frame>>,
 }
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -186,6 +187,7 @@ impl App {
             area: RECT::default(),
             renderer: None,
             software: false,
+            bgra: Vec::new(),
             last: None,
         }
     }
@@ -454,6 +456,7 @@ impl App {
         self.seq = 0;
         self.renderer = None;
         self.software = false;
+        self.bgra.clear();
         self.last = None;
         self.codec.clear();
         self.code.clear();
@@ -606,7 +609,11 @@ impl App {
         if IsIconic(self.hwnd) != 0 {
             return;
         }
-        if self.renderer.as_ref().is_some_and(|r| r.size != (f.w, f.h)) {
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.size != (f.w, f.h) || r.full_range != f.full_range)
+        {
             self.renderer = None
         }
         if !self.software {
@@ -619,6 +626,7 @@ impl App {
             self.renderer = None;
             self.software = true
         }
+        f.to_bgra(&mut self.bgra);
         let dc = GetDC(self.video);
         let r = rect(self.video);
         let info = BITMAPINFO {
@@ -642,7 +650,7 @@ impl App {
             0,
             f.w as _,
             f.h as _,
-            f.pixels.as_ptr().cast(),
+            self.bgra.as_ptr().cast(),
             &info,
             DIB_RGB_COLORS,
             SRCCOPY,

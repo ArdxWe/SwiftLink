@@ -67,7 +67,7 @@ mod tests {
             .is_err()
         );
         let (ev, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let send = tokio::spawn(video::capture(a.screen.clone(), ev, false));
+        let send = tokio::spawn(video::capture(a.screen.clone(), ev, false, false));
         let track = tokio::time::timeout(std::time::Duration::from_secs(6), b.remote.recv())
             .await?
             .unwrap();
@@ -79,7 +79,7 @@ mod tests {
         {
             let f = frames.borrow();
             let f = f.as_ref().unwrap();
-            assert_eq!((f.w, f.h, f.pixels.len()), (640, 360, 640 * 360 * 4));
+            assert_eq!((f.w, f.h, f.pixels.len()), (640, 360, 640 * 360 * 3 / 2));
         }
         send.abort();
         receive.abort();

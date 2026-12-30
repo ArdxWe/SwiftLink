@@ -20,6 +20,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }()
   let relay: Bool
   let host: Bool
+  private let mode: Mode
   private var previousBytes = 0
   private var sessionBytes = 0
   let pc: RTCPeerConnection
@@ -37,6 +38,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   init(host: Bool, mode: Mode, stun: String = "", turn: TurnCredential? = nil) throws {
     relay = turn != nil
     self.host = host
+    self.mode = mode
     let config = RTCConfiguration()
     config.sdpSemantics = .unifiedPlan
     config.bundlePolicy = .maxBundle
@@ -92,10 +94,20 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       let options = RTCRtpTransceiverInit()
       options.direction = .sendOnly
       let encoding = RTCRtpEncodingParameters()
+      encoding.minBitrateBps = NSNumber(value: 500_000)
       encoding.maxBitrateBps = NSNumber(value: mode.bitrate)
       encoding.maxFramerate = NSNumber(value: mode.fps)
+      encoding.bitratePriority = 2.0
+      encoding.networkPriority = .high
       options.sendEncodings = [encoding]
-      guard pc.addTransceiver(with: track, init: options) != nil else { throw LinkError("Failed to initialize video") }
+      guard let transceiver = pc.addTransceiver(with: track, init: options) else {
+        throw LinkError("Failed to initialize video")
+      }
+      let parameters = transceiver.sender.parameters
+      parameters.degradationPreference = NSNumber(
+        value: RTCDegradationPreference.maintainResolution.rawValue)
+      transceiver.sender.parameters = parameters
+      applyBitrate()
     } else {
       screen = nil
     }
@@ -146,6 +158,15 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     #endif
     try await pc.setRemoteDescription(
       RTCSessionDescription(type: host ? .answer : .offer, sdp: sdp))
+    applyBitrate()
+  }
+  private func applyBitrate() {
+    guard host else { return }
+    let start = relay ? min(mode.startBitrate, 5_000_000) : mode.startBitrate
+    _ = pc.setBweMinBitrateBps(
+      NSNumber(value: 500_000),
+      currentBitrateBps: NSNumber(value: start),
+      maxBitrateBps: NSNumber(value: mode.bitrate))
   }
   func send(_ data: Data, move: Bool = false) {
     let dc = move ? motion : channel

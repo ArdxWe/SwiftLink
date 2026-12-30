@@ -8,6 +8,7 @@ enum Mode: Int, CaseIterable {
   case wide = 1440
   var fps: Int { self == .hd ? 30 : 60 }
   var bitrate: Int { self == .hd ? 5_000_000 : self == .full ? 12_000_000 : 22_000_000 }
+  var startBitrate: Int { self == .hd ? 2_500_000 : self == .full ? 6_000_000 : 10_000_000 }
   var width: Int { rawValue * 16 / 9 }
 }
 final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
