@@ -54,6 +54,11 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
     seq += 1
     session?.input(["kind": "move", "seq": seq, "x": x, "y": y])
   }
+  private func flushPendingMove() {
+    guard let pos = pendingMove else { return }
+    cancelPendingMove()
+    flushMove(pos.x, pos.y, at: CACurrentMediaTime())
+  }
   nonisolated func videoView(_ videoView: RTCVideoRenderer, didChangeVideoSize size: CGSize) {
     DispatchQueue.main.async { [weak self] in
       self?.size = size
@@ -132,6 +137,7 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   override func scrollWheel(with e: NSEvent) {
     guard renderer.frame.contains(convert(e.locationInWindow, from: nil)), e.scrollingDeltaY != 0
     else { return }
+    flushPendingMove()
     session?.input(["kind": "scroll", "delta": e.scrollingDeltaY > 0 ? 1 : -1])
   }
   private static let codes: [UInt16: String] = {
@@ -156,6 +162,7 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   }()
   private func key(_ e: NSEvent, _ down: Bool) {
     guard let name = Self.codes[e.keyCode] else { return }
+    flushPendingMove()
     if down { keys.insert(e.keyCode) } else { keys.remove(e.keyCode) }
     session?.input(["kind": "key", "code": name, "down": down])
   }

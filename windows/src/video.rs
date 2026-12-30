@@ -597,7 +597,8 @@ pub async fn capture(
             ensure!(units.buf.len() < 8_000_000, "Encoded frame too large");
             while let Some(data) = units.pop() {
                 if !running {
-                    if desktop {
+                    // Cache only preferred GPU pipelines so a transient fallback cannot pin later sessions.
+                    if desktop && pipeline != Pipeline::CpuScale {
                         *CACHED_ENCODER.lock().unwrap() = Some((name, pipeline));
                     }
                     let label = match name {

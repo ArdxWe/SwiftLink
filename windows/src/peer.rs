@@ -229,6 +229,9 @@ impl Peer {
         let needle = if self.relay { " typ relay" } else { " typ srflx" };
         let mut mapped_deadline: Option<tokio::time::Instant> = None;
         loop {
+            // Register before reading SDP so a candidate that arrives in between still wakes us.
+            let mut notified = std::pin::pin!(self.candidate_notify.notified());
+            notified.as_mut().enable();
             if self.public && mapped_deadline.is_none() {
                 if let Some(local) = self.pc.local_description().await {
                     if local.sdp.contains(needle) {
@@ -244,10 +247,9 @@ impl Peer {
             if tokio::time::Instant::now() >= stop_at {
                 break;
             }
-            let notified = self.candidate_notify.notified();
             tokio::select! {
                 _ = gathered.recv() => break,
-                _ = notified => {}
+                _ = &mut notified => {}
                 _ = tokio::time::sleep_until(stop_at) => break,
             }
         }

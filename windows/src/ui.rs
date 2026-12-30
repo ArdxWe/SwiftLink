@@ -741,6 +741,7 @@ impl App {
         }
         if msg == WM_MOUSEWHEEL {
             if self.focused {
+                self.flush_pending_move();
                 self.input(
                     false,
                     json!({"kind":"scroll","delta":((w>>16) as i16).signum()}),
@@ -959,6 +960,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 } else if let Some(code) = key(w, l) {
                     let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                     if !down || l & (1 << 30) == 0 {
+                        a.flush_pending_move();
                         a.input(false, json!({"kind":"key","code":code,"down":down}));
                     }
                 }
