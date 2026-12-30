@@ -8,6 +8,8 @@
     private var index: Int64 = 0
     private var width: Int32 = 0
     private var height: Int32 = 0
+    private var scaled: CVPixelBuffer?
+    private var scratch = [UInt8]()
     let resolutionAlignment = 2
     let applyAlignmentToAllSimulcastLayers = false
     let supportsNativeHandle = true
@@ -44,6 +46,7 @@
     func release() -> Int {
       if let encoder { x264_encoder_close(encoder) }
       encoder = nil
+      scaled = nil
       return 0
     }
     func setBitrate(_ bitrate: UInt32, framerate: UInt32) -> Int32 {
@@ -59,12 +62,11 @@
       _ frame: RTCVideoFrame, codecSpecificInfo: RTCCodecSpecificInfo?,
       frameTypes: [NSNumber]
     ) -> Int {
-      guard let encoder, let output, let cv = frame.buffer as? RTCCVPixelBuffer else { return -1 }
-      let buffer = cv.pixelBuffer
+      guard let encoder, let output, let cv = frame.buffer as? RTCCVPixelBuffer,
+        let buffer = prepared(cv)
+      else { return -1 }
       // x264 reads both planes synchronously using the dimensions supplied at open.
-      guard frame.width == width, frame.height == height,
-        CVPixelBufferGetWidth(buffer) == Int(width), CVPixelBufferGetHeight(buffer) == Int(height),
-        CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+      guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         CVPixelBufferGetPlaneCount(buffer) == 2,
         CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
       else { return -1 }
@@ -93,8 +95,8 @@
       let image = RTCEncodedImage()
       // x264 owns the contiguous Annex B payload until the next encode call.
       image.buffer = Data(bytes: nals.pointee.p_payload, count: Int(bytes))
-      image.encodedWidth = frame.width
-      image.encodedHeight = frame.height
+      image.encodedWidth = width
+      image.encodedHeight = height
       image.timeStamp = UInt32(bitPattern: frame.timeStamp)
       image.captureTimeMs = frame.timeStampNs / 1_000_000
       image.frameType = result.b_keyframe != 0 ? .videoFrameKey : .videoFrameDelta
@@ -102,6 +104,34 @@
       let info = RTCCodecSpecificInfoH264()
       info.packetizationMode = .nonInterleaved
       return output(image, info) ? 0 : -1
+    }
+    // Native-handle frames keep the source texture; crop and scale to the opened size.
+    private func prepared(_ cv: RTCCVPixelBuffer) -> CVPixelBuffer? {
+      let src = cv.pixelBuffer
+      if !cv.requiresCropping(),
+        CVPixelBufferGetWidth(src) == Int(width), CVPixelBufferGetHeight(src) == Int(height)
+      {
+        return src
+      }
+      if scaled == nil || CVPixelBufferGetWidth(scaled!) != Int(width)
+        || CVPixelBufferGetHeight(scaled!) != Int(height)
+      {
+        var pixel: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: String]] as CFDictionary
+        guard
+          CVPixelBufferCreate(
+            nil, Int(width), Int(height), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, attrs,
+            &pixel) == kCVReturnSuccess
+        else { return nil }
+        scaled = pixel
+      }
+      guard let scaled else { return nil }
+      let needed = Int(cv.bufferSizeForCroppingAndScaling(toWidth: width, height: height))
+      if scratch.count < needed { scratch = [UInt8](repeating: 0, count: needed) }
+      let ok = scratch.withUnsafeMutableBufferPointer { tmp in
+        cv.cropAndScale(to: scaled, withTempBuffer: needed == 0 ? nil : tmp.baseAddress)
+      }
+      return ok ? scaled : nil
     }
   }
 #endif
