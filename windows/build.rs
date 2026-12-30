@@ -21,7 +21,17 @@ fn main() {
     let res_path = out_dir.join("SwiftLink.res");
 
     // Forward slashes work in both Microsoft rc.exe and zig rc.
-    let icon_escaped = icon.to_string_lossy().replace('\\', "/");
+    // canonicalize() on Windows returns a `\\?\` verbatim path; rc.exe does not
+    // treat `/` as a separator after that prefix, so convert to a normal path first.
+    let icon_raw = icon.to_string_lossy();
+    let icon_norm = match icon_raw.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => icon_raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(icon_raw.as_ref())
+            .to_string(),
+    };
+    let icon_escaped = icon_norm.replace('\\', "/");
     fs::write(&rc_path, format!("1 ICON \"{icon_escaped}\"\n"))
         .expect("failed to write Windows resource script");
 
