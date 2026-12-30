@@ -2,7 +2,7 @@ use crate::video::Frame;
 use std::{cell::Cell, mem::ManuallyDrop};
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND},
+        Foundation::{HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::*,
@@ -33,6 +33,7 @@ pub struct Renderer {
     upload: UploadPath,
     input_view: ID3D11VideoProcessorInputView,
     pub size: (u32, u32),
+    viewport: (u32, u32),
     pub full_range: bool,
     pub bt709: bool,
 }
@@ -41,11 +42,13 @@ impl Renderer {
     pub fn new(
         window: windows_sys::Win32::Foundation::HWND,
         f: &Frame,
+        viewport: (u32, u32),
     ) -> windows::core::Result<Self> {
         let desc = DXGI_SWAP_CHAIN_DESC {
             BufferDesc: DXGI_MODE_DESC {
-                Width: f.w,
-                Height: f.h,
+                // DXGI derives the physical back-buffer size from the video HWND.
+                Width: 0,
+                Height: 0,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 ..Default::default()
             },
@@ -77,6 +80,7 @@ impl Renderer {
             )?;
         }
         let swap = swap.unwrap();
+        let output = unsafe { swap.GetDesc()? }.BufferDesc;
         let device = device.unwrap();
         let context = context.unwrap();
 
@@ -95,8 +99,8 @@ impl Renderer {
                 Numerator: 60,
                 Denominator: 1,
             },
-            OutputWidth: f.w,
-            OutputHeight: f.h,
+            OutputWidth: output.Width,
+            OutputHeight: output.Height,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc)? };
@@ -205,7 +209,7 @@ impl Renderer {
             )
         };
 
-        Ok(Self {
+        let renderer = Self {
             swap,
             context,
             video_device,
@@ -215,12 +219,40 @@ impl Renderer {
             upload,
             input_view,
             size: (f.w, f.h),
+            viewport,
             full_range: f.full_range,
             bt709: f.bt709,
-        })
+        };
+        renderer.set_output(output);
+        Ok(renderer)
     }
 
-    pub fn show(&self, f: &Frame) -> windows::core::Result<()> {
+    fn set_output(&self, output: DXGI_MODE_DESC) {
+        let dst = RECT {
+            right: output.Width as i32,
+            bottom: output.Height as i32,
+            ..Default::default()
+        };
+        unsafe {
+            self.video_context.VideoProcessorSetOutputTargetRect(
+                &self.processor, true, Some(&dst),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &self.processor, 0, true, Some(&dst),
+            );
+        }
+    }
+
+    pub fn show(&mut self, f: &Frame, viewport: (u32, u32)) -> windows::core::Result<()> {
+        if self.viewport != viewport {
+            // Per-frame target views have been dropped before Present. Keep the
+            // source textures and decoder at their original resolution.
+            unsafe {
+                self.swap.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+                self.set_output(self.swap.GetDesc()?.BufferDesc);
+            }
+            self.viewport = viewport;
+        }
         let (w, h) = (f.w as usize, f.h as usize);
         let y_len = w * h;
         let uv_w = w / 2;
@@ -319,5 +351,36 @@ impl Renderer {
             blt_res?;
             self.swap.Present(0, DXGI_PRESENT(0)).ok()
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and hardware D3D11 video processing"]
+fn resize_video_surface() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let frame = Frame {
+        w: 640,
+        h: 360,
+        full_range: false,
+        bt709: true,
+        pixels: vec![128; 640 * 360 * 3 / 2],
+    };
+    unsafe {
+        let window = CreateWindowExW(
+            0, windows_sys::w!("STATIC"), std::ptr::null(), WS_POPUP,
+            0, 0, 320, 180, std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null(),
+        );
+        assert!(!window.is_null());
+        let mut renderer = Renderer::new(window, &frame, (320, 180)).unwrap();
+        for (w, h) in [(320, 180), (1280, 720), (801, 451), (320, 180)] {
+            assert_ne!(MoveWindow(window, 0, 0, w, h, 0), 0);
+            let size = (w as u32, h as u32);
+            renderer.show(&frame, size).unwrap();
+            let desc = renderer.swap.GetDesc().unwrap().BufferDesc;
+            assert_eq!((desc.Width, desc.Height), size);
+        }
+        drop(renderer);
+        DestroyWindow(window);
     }
 }
