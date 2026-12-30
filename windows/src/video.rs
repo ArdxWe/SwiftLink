@@ -1,6 +1,13 @@
 use crate::Event;
 use anyhow::{Context, Result, bail, ensure};
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
@@ -19,6 +26,7 @@ pub struct Frame {
     pub w: u32,
     pub h: u32,
     pub full_range: bool,
+    pub bt709: bool,
     pub pixels: Vec<u8>,
 }
 
@@ -46,22 +54,43 @@ impl Frame {
                 let y = y_row[col] as i32;
                 let u = u_plane[uv_row + col / 2] as i32 - 128;
                 let v = v_plane[uv_row + col / 2] as i32 - 128;
-                let (r, g, b) = if self.full_range {
-                    // BT.709 full-range coefficients scaled by 256.
-                    let y256 = y << 8;
-                    (
-                        (y256 + 403 * v + 128) >> 8,
-                        (y256 - 48 * u - 120 * v + 128) >> 8,
-                        (y256 + 475 * u + 128) >> 8,
-                    )
-                } else {
-                    // BT.709 studio-range coefficients scaled by 256.
-                    let c = (y - 16).max(0) * 298;
-                    (
-                        (c + 459 * v + 128) >> 8,
-                        (c - 55 * u - 136 * v + 128) >> 8,
-                        (c + 541 * u + 128) >> 8,
-                    )
+                let (r, g, b) = match (self.bt709, self.full_range) {
+                    (true, true) => {
+                        // BT.709 full-range coefficients scaled by 256.
+                        let y256 = y << 8;
+                        (
+                            (y256 + 403 * v + 128) >> 8,
+                            (y256 - 48 * u - 120 * v + 128) >> 8,
+                            (y256 + 475 * u + 128) >> 8,
+                        )
+                    }
+                    (true, false) => {
+                        // BT.709 studio-range coefficients scaled by 256.
+                        let c = (y - 16).max(0) * 298;
+                        (
+                            (c + 459 * v + 128) >> 8,
+                            (c - 55 * u - 136 * v + 128) >> 8,
+                            (c + 541 * u + 128) >> 8,
+                        )
+                    }
+                    (false, true) => {
+                        // BT.601 full-range coefficients scaled by 256.
+                        let y256 = y << 8;
+                        (
+                            (y256 + 359 * v + 128) >> 8,
+                            (y256 - 88 * u - 183 * v + 128) >> 8,
+                            (y256 + 454 * u + 128) >> 8,
+                        )
+                    }
+                    (false, false) => {
+                        // BT.601 studio-range coefficients scaled by 256.
+                        let c = (y - 16).max(0) * 298;
+                        (
+                            (c + 409 * v + 128) >> 8,
+                            (c - 100 * u - 208 * v + 128) >> 8,
+                            (c + 516 * u + 128) >> 8,
+                        )
+                    }
                 };
                 let o = col * 4;
                 dst_row[o] = clamp(b);
@@ -71,6 +100,186 @@ impl Frame {
             }
         }
     }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl BitReader<'_> {
+    fn u(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0;
+        for _ in 0..n {
+            let byte = *self.data.get(self.bit / 8)?;
+            v = (v << 1) | u32::from((byte >> (7 - (self.bit % 8))) & 1);
+            self.bit += 1;
+        }
+        Some(v)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.u(1)? == 0 {
+            zeros += 1;
+            if zeros > 30 {
+                return None;
+            }
+        }
+        Some((1 << zeros) - 1 + if zeros == 0 { 0 } else { self.u(zeros)? })
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let k = self.ue()?;
+        Some(if k & 1 == 1 {
+            ((k >> 1) + 1) as i32
+        } else {
+            -((k >> 1) as i32)
+        })
+    }
+}
+
+fn rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut i = 0;
+    while i < nal.len() {
+        if i + 2 < nal.len() && nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] == 3 {
+            out.extend_from_slice(&nal[i..i + 2]);
+            i += 3;
+        } else {
+            out.push(nal[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn skip_scaling_list(bits: &mut BitReader, size: usize) -> Option<()> {
+    let (mut last, mut next) = (8i32, 8i32);
+    for _ in 0..size {
+        if next != 0 {
+            next = (last + bits.se()? + 256) % 256;
+        }
+        if next != 0 {
+            last = next;
+        }
+    }
+    Some(())
+}
+
+/// Read `matrix_coefficients` from an H.264 SPS. `None` means the NAL could not be parsed.
+fn sps_bt709(nal: &[u8]) -> Option<bool> {
+    if nal.first().map(|b| b & 31) != Some(7) {
+        return None;
+    }
+    let data = rbsp(nal.get(1..)?);
+    let mut bits = BitReader {
+        data: &data,
+        bit: 0,
+    };
+    let profile = bits.u(8)?;
+    bits.u(8)?;
+    bits.u(8)?;
+    bits.ue()?;
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma = bits.ue()?;
+        if chroma == 3 {
+            bits.u(1)?;
+        }
+        bits.ue()?;
+        bits.ue()?;
+        bits.u(1)?;
+        if bits.u(1)? == 1 {
+            let n = if chroma != 3 { 8 } else { 12 };
+            for i in 0..n {
+                if bits.u(1)? == 1 {
+                    skip_scaling_list(&mut bits, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    bits.ue()?;
+    match bits.ue()? {
+        0 => {
+            bits.ue()?;
+        }
+        1 => {
+            bits.u(1)?;
+            bits.se()?;
+            bits.se()?;
+            for _ in 0..bits.ue()? {
+                bits.se()?;
+            }
+        }
+        _ => {}
+    }
+    bits.ue()?;
+    bits.u(1)?;
+    bits.ue()?;
+    bits.ue()?;
+    if bits.u(1)? == 0 {
+        bits.u(1)?;
+    }
+    bits.u(1)?;
+    if bits.u(1)? == 1 {
+        bits.ue()?;
+        bits.ue()?;
+        bits.ue()?;
+        bits.ue()?;
+    }
+    if bits.u(1)? == 0 {
+        return Some(false);
+    }
+    if bits.u(1)? == 1 && bits.u(8)? == 255 {
+        bits.u(16)?;
+        bits.u(16)?;
+    }
+    if bits.u(1)? == 1 {
+        bits.u(1)?;
+    }
+    if bits.u(1)? == 0 {
+        return Some(false);
+    }
+    bits.u(3)?;
+    bits.u(1)?;
+    if bits.u(1)? == 0 {
+        return Some(false);
+    }
+    bits.u(8)?;
+    bits.u(8)?;
+    Some(bits.u(8)? == 1)
+}
+
+fn annexb_bt709(data: &[u8]) -> Option<bool> {
+    let mut i = 0;
+    let mut found = None;
+    while i + 3 <= data.len() {
+        let start = if data[i..].starts_with(&[0, 0, 1]) {
+            i + 3
+        } else if i + 4 <= data.len() && data[i..].starts_with(&[0, 0, 0, 1]) {
+            i + 4
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut end = start;
+        while end + 3 <= data.len() && !data[end..].starts_with(&[0, 0, 1]) {
+            end += 1;
+        }
+        if end + 3 > data.len() {
+            end = data.len();
+        } else if end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if let Some(bt709) = data.get(start..end).and_then(sps_bt709) {
+            found = Some(bt709);
+        }
+        i = end;
+    }
+    found
 }
 
 fn ffmpeg() -> Result<Command> {
@@ -123,8 +332,6 @@ impl Units {
 enum Pipeline {
     /// Zero-copy D3D11 capture (+ optional GPU `scale_d3d11`) straight into NVENC or AMF.
     D3d11Gpu,
-    /// Zero-copy D3D11 capture directly into encoder without `scale_d3d11`.
-    D3d11Direct,
     /// Zero-copy D3D11 capture (+ optional GPU `scale_d3d11`) mapped into Quick Sync.
     QsvGpu,
     /// Fallback CPU readback/scale to NV12 (also used for GDI + libx264).
@@ -198,7 +405,6 @@ fn encoder(
                 vf = Some(format!("scale_d3d11=width={w}:height={h}:format=nv12"));
             }
         }
-        Pipeline::D3d11Direct => {}
         Pipeline::QsvGpu => {
             let prefix = target_size
                 .map(|(w, h)| format!("scale_d3d11=width={w}:height={h}:format=nv12,"))
@@ -308,9 +514,7 @@ pub async fn capture(
     let mut candidates: Vec<(&str, Pipeline)> = Vec::new();
     if desktop {
         candidates.push(("h264_nvenc", Pipeline::D3d11Gpu));
-        if target_size.is_some() {
-            candidates.push(("h264_nvenc", Pipeline::D3d11Direct));
-        }
+        candidates.push(("h264_nvenc", Pipeline::CpuScale));
         candidates.push(("h264_qsv", Pipeline::QsvGpu));
         candidates.push(("h264_qsv", Pipeline::CpuScale));
         candidates.push(("h264_amf", Pipeline::D3d11Gpu));
@@ -412,6 +616,7 @@ async fn read_y4m_frame(
     w: u32,
     h: u32,
     full_range: bool,
+    bt709: bool,
     mut pixels: Vec<u8>,
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
 ) -> Result<Frame> {
@@ -427,6 +632,7 @@ async fn read_y4m_frame(
         w,
         h,
         full_range,
+        bt709,
         pixels,
     })
 }
@@ -470,6 +676,8 @@ pub async fn display(
         .spawn()?;
     let mut input = proc.stdin.take().unwrap();
     let mut output = BufReader::with_capacity(256 * 1024, proc.stdout.take().unwrap());
+    let matrix = Arc::new(AtomicBool::new(false));
+    let decode_matrix = matrix.clone();
     let decode = async {
         let (w, h, full_range) =
             tokio::time::timeout(Duration::from_secs(12), read_y4m_header(&mut output))
@@ -487,7 +695,14 @@ pub async fn display(
                 .unwrap_or_default();
             let frame = tokio::time::timeout(
                 Duration::from_secs(12),
-                read_y4m_frame(w, h, full_range, pixels, &mut output),
+                read_y4m_frame(
+                    w,
+                    h,
+                    full_range,
+                    decode_matrix.load(Ordering::Relaxed),
+                    pixels,
+                    &mut output,
+                ),
             )
             .await
             .context("Timed out waiting for video frame")??;
@@ -510,6 +725,9 @@ pub async fn display(
                 if s.prev_dropped_packets > 0 && last.elapsed() > Duration::from_millis(400) {
                     let _=pc.write_rtcp(&[Box::new(webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication{sender_ssrc:0,media_ssrc:track.ssrc()})]).await;
                     last = tokio::time::Instant::now();
+                }
+                if let Some(bt709) = annexb_bt709(&s.data) {
+                    matrix.store(bt709, Ordering::Relaxed);
                 }
                 input.write_all(&s.data).await?;
             }
@@ -543,12 +761,38 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(data));
         let (w, h, full_range) = read_y4m_header(&mut reader).await?;
         assert_eq!((w, h, full_range), (4, 2, true));
-        let frame = read_y4m_frame(w, h, full_range, Vec::new(), &mut reader).await?;
+        let frame = read_y4m_frame(w, h, full_range, false, Vec::new(), &mut reader).await?;
         assert_eq!(frame.pixels.len(), 12);
         let mut bgra = Vec::new();
         frame.to_bgra(&mut bgra);
         assert_eq!(bgra.len(), 32);
         assert_eq!(&bgra[..4], &[255, 255, 255, 255]);
         Ok(())
+    }
+
+    fn annexb_with_sps(sps: &[u8]) -> Vec<u8> {
+        let mut data = vec![0, 0, 0, 1];
+        data.extend_from_slice(sps);
+        data
+    }
+
+    #[test]
+    fn reads_h264_sps_color_matrix() {
+        // Constrained baseline SPS with no VUI: unspecified matrix defaults to BT.601.
+        let untagged = [
+            0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+            0x00, 0x00, 0x03, 0x00, 0x20, 0xf1, 0x22, 0x6a,
+        ];
+        let bt709 = [
+            0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9b, 0x01, 0x6a, 0x02, 0x02, 0x02, 0x80, 0x00,
+            0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03, 0x01, 0x07, 0x89, 0x13, 0x50,
+        ];
+        let bt601 = [
+            0x67, 0x42, 0xc0, 0x0a, 0xda, 0x10, 0x9b, 0x01, 0x6a, 0x0c, 0x0c, 0x0c, 0x80, 0x00,
+            0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03, 0x01, 0x07, 0x89, 0x13, 0x50,
+        ];
+        assert_eq!(annexb_bt709(&annexb_with_sps(&untagged)), Some(false));
+        assert_eq!(annexb_bt709(&annexb_with_sps(&bt709)), Some(true));
+        assert_eq!(annexb_bt709(&annexb_with_sps(&bt601)), Some(false));
     }
 }

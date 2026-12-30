@@ -24,6 +24,7 @@ pub struct Renderer {
     input_view: ID3D11VideoProcessorInputView,
     pub size: (u32, u32),
     pub full_range: bool,
+    pub bt709: bool,
 }
 
 impl Renderer {
@@ -93,9 +94,9 @@ impl Renderer {
 
         unsafe {
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            // Bit 2: YCbCr_Matrix (1 = BT.709), Bits 4..5: Nominal_Range (1 = 16..235, 2 = 0..255).
+            // Bit 2: YCbCr_Matrix (0 = BT.601, 1 = BT.709), Bits 4..5: Nominal_Range (1 = 16..235, 2 = 0..255).
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | ((if f.full_range { 2 } else { 1 }) << 4),
+                _bitfield: (u32::from(f.bt709) << 2) | ((if f.full_range { 2 } else { 1 }) << 4),
             };
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
             video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
@@ -162,6 +163,7 @@ impl Renderer {
             input_view: input_view.unwrap(),
             size: (f.w, f.h),
             full_range: f.full_range,
+            bt709: f.bt709,
         })
     }
 

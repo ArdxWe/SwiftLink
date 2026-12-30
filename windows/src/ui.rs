@@ -612,7 +612,7 @@ impl App {
         if self
             .renderer
             .as_ref()
-            .is_some_and(|r| r.size != (f.w, f.h) || r.full_range != f.full_range)
+            .is_some_and(|r| r.size != (f.w, f.h) || r.full_range != f.full_range || r.bt709 != f.bt709)
         {
             self.renderer = None
         }
