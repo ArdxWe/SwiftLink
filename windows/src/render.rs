@@ -1,5 +1,5 @@
 use crate::video::Frame;
-use std::mem::ManuallyDrop;
+use std::{cell::Cell, mem::ManuallyDrop};
 use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
@@ -12,6 +12,17 @@ use windows::{
     core::Interface,
 };
 
+enum UploadPath {
+    /// Direct `D3D11_USAGE_DYNAMIC` upload with `WRITE_DISCARD` (zero extra GPU copy).
+    Dynamic(ID3D11Texture2D),
+    /// Double-buffered `STAGING` ring -> `DEFAULT` NV12 copy (avoids stalling on GPU).
+    DoubleStaging {
+        staging: [ID3D11Texture2D; 2],
+        nv12: ID3D11Texture2D,
+        next: Cell<usize>,
+    },
+}
+
 pub struct Renderer {
     swap: IDXGISwapChain,
     context: ID3D11DeviceContext,
@@ -19,8 +30,7 @@ pub struct Renderer {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    staging: ID3D11Texture2D,
-    nv12: ID3D11Texture2D,
+    upload: UploadPath,
     input_view: ID3D11VideoProcessorInputView,
     pub size: (u32, u32),
     pub full_range: bool,
@@ -103,7 +113,7 @@ impl Renderer {
             video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
         }
 
-        let staging_desc = D3D11_TEXTURE2D_DESC {
+        let base_desc = D3D11_TEXTURE2D_DESC {
             Width: f.w,
             Height: f.h,
             MipLevels: 1,
@@ -113,24 +123,11 @@ impl Renderer {
                 Count: 1,
                 Quality: 0,
             },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_DECODER.0 as u32,
             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
             MiscFlags: 0,
         };
-        let mut staging = None;
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
-        let staging = staging.unwrap();
-
-        let nv12_desc = D3D11_TEXTURE2D_DESC {
-            Usage: D3D11_USAGE_DEFAULT,
-            CPUAccessFlags: 0,
-            ..staging_desc
-        };
-        let mut nv12 = None;
-        unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12))? };
-        let nv12 = nv12.unwrap();
-
         let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -141,15 +138,72 @@ impl Renderer {
                 },
             },
         };
-        let mut input_view = None;
-        unsafe {
-            video_device.CreateVideoProcessorInputView(
-                &nv12,
-                &enumerator,
-                &input_desc,
-                Some(&mut input_view),
-            )?;
-        }
+
+        // Prefer zero-copy DYNAMIC + WRITE_DISCARD when the driver supports it;
+        // otherwise fall back to double-buffered STAGING to avoid CPU/GPU stalls.
+        let mut dynamic_tex = None;
+        let mut dynamic_view = None;
+        let dynamic_ok = unsafe {
+            device
+                .CreateTexture2D(&base_desc, None, Some(&mut dynamic_tex))
+                .is_ok()
+                && dynamic_tex.as_ref().is_some_and(|tex| {
+                    video_device
+                        .CreateVideoProcessorInputView(
+                            tex,
+                            &enumerator,
+                            &input_desc,
+                            Some(&mut dynamic_view),
+                        )
+                        .is_ok()
+                })
+        };
+
+        let (upload, input_view) = if dynamic_ok {
+            (
+                UploadPath::Dynamic(dynamic_tex.unwrap()),
+                dynamic_view.unwrap(),
+            )
+        } else {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..base_desc
+            };
+            let mut s0 = None;
+            let mut s1 = None;
+            unsafe {
+                device.CreateTexture2D(&staging_desc, None, Some(&mut s0))?;
+                device.CreateTexture2D(&staging_desc, None, Some(&mut s1))?;
+            }
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                ..base_desc
+            };
+            let mut nv12 = None;
+            unsafe { device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12))? };
+            let nv12 = nv12.unwrap();
+            let mut view = None;
+            unsafe {
+                video_device.CreateVideoProcessorInputView(
+                    &nv12,
+                    &enumerator,
+                    &input_desc,
+                    Some(&mut view),
+                )?;
+            }
+            (
+                UploadPath::DoubleStaging {
+                    staging: [s0.unwrap(), s1.unwrap()],
+                    nv12,
+                    next: Cell::new(0),
+                },
+                view.unwrap(),
+            )
+        };
 
         Ok(Self {
             swap,
@@ -158,9 +212,8 @@ impl Renderer {
             video_context,
             enumerator,
             processor,
-            staging,
-            nv12,
-            input_view: input_view.unwrap(),
+            upload,
+            input_view,
             size: (f.w, f.h),
             full_range: f.full_range,
             bt709: f.bt709,
@@ -177,19 +230,35 @@ impl Renderer {
             return Ok(());
         }
         unsafe {
+            let (upload_tex, map_type, copy_to) = match &self.upload {
+                UploadPath::Dynamic(tex) => (tex, D3D11_MAP_WRITE_DISCARD, None),
+                UploadPath::DoubleStaging {
+                    staging,
+                    nv12,
+                    next,
+                } => {
+                    let idx = next.get();
+                    next.set(idx ^ 1);
+                    (&staging[idx], D3D11_MAP_WRITE, Some(nv12))
+                }
+            };
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&self.staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
+                .Map(upload_tex, 0, map_type, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
             let dst = mapped.pData.cast::<u8>();
 
-            // Copy Y plane row by row respecting GPU pitch.
+            // Copy Y plane (single memcpy when GPU row pitch matches width).
             let y_src = f.pixels.as_ptr();
-            for row in 0..h {
-                std::ptr::copy_nonoverlapping(y_src.add(row * w), dst.add(row * pitch), w);
+            if pitch == w {
+                std::ptr::copy_nonoverlapping(y_src, dst, y_len);
+            } else {
+                for row in 0..h {
+                    std::ptr::copy_nonoverlapping(y_src.add(row * w), dst.add(row * pitch), w);
+                }
             }
 
-            // Interleave planar U and V directly into the NV12 UV plane.
+            // Interleave planar U and V into NV12 UV plane in 8-pair chunks for auto-vectorization.
             let uv_dst = dst.add(pitch * h);
             let u_src = &f.pixels[y_len..y_len + uv_len];
             let v_src = &f.pixels[y_len + uv_len..y_len + uv_len * 2];
@@ -197,13 +266,25 @@ impl Renderer {
                 let u_row = &u_src[row * uv_w..(row + 1) * uv_w];
                 let v_row = &v_src[row * uv_w..(row + 1) * uv_w];
                 let out_row = std::slice::from_raw_parts_mut(uv_dst.add(row * pitch), w);
-                for col in 0..uv_w {
+                let mut col = 0;
+                while col + 8 <= uv_w {
+                    let o = col * 2;
+                    for k in 0..8 {
+                        out_row[o + k * 2] = u_row[col + k];
+                        out_row[o + k * 2 + 1] = v_row[col + k];
+                    }
+                    col += 8;
+                }
+                while col < uv_w {
                     out_row[col * 2] = u_row[col];
                     out_row[col * 2 + 1] = v_row[col];
+                    col += 1;
                 }
             }
-            self.context.Unmap(&self.staging, 0);
-            self.context.CopyResource(&self.nv12, &self.staging);
+            self.context.Unmap(upload_tex, 0);
+            if let Some(nv12) = copy_to {
+                self.context.CopyResource(nv12, upload_tex);
+            }
 
             let target: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {

@@ -4,16 +4,36 @@ use std::collections::BTreeSet;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Event {
-    Move { x: f64, y: f64 },
-    Button { button: u8, down: bool },
-    Key { code: String, down: bool },
-    Scroll { delta: i32 },
+    Move {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
+    Button {
+        button: u8,
+        down: bool,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default)]
+        seq: Option<u64>,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    Scroll {
+        delta: i32,
+    },
     Reset,
 }
 #[derive(Default)]
 pub struct Controls {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    last_seq: u64,
 }
 impl Controls {
     pub fn reset(&mut self) {
@@ -24,12 +44,70 @@ impl Controls {
             platform::key(k, false)
         }
     }
+    /// Parse and apply an input packet in a single pass, enforcing pointer-channel
+    /// filtering, monotonic sequence numbers, and click positioning.
+    pub fn apply_packet(&mut self, moving: bool, data: &[u8]) {
+        let Ok(e) = serde_json::from_slice::<Event>(data) else {
+            return;
+        };
+        if moving && !matches!(e, Event::Move { .. }) {
+            return;
+        }
+        match e {
+            Event::Move { x, y, seq } => {
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    return;
+                }
+                if let Some(s) = seq {
+                    if s <= self.last_seq {
+                        return;
+                    }
+                    self.last_seq = s;
+                }
+                platform::position(x, y, self.buttons.first().copied());
+            }
+            Event::Button {
+                button,
+                down,
+                x,
+                y,
+                seq,
+            } => {
+                if let (Some(x), Some(y)) = (x, y) {
+                    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                        return;
+                    }
+                    let fresh = match seq {
+                        Some(s) if s > self.last_seq => {
+                            self.last_seq = s;
+                            true
+                        }
+                        None => true,
+                        _ => false,
+                    };
+                    if fresh {
+                        platform::position(x, y, self.buttons.first().copied());
+                    }
+                }
+                self.apply(Event::Button {
+                    button,
+                    down,
+                    x: None,
+                    y: None,
+                    seq: None,
+                });
+            }
+            other => self.apply(other),
+        }
+    }
     pub fn apply(&mut self, e: Event) {
         match e {
-            Event::Move { x, y } if (0.0..=1.).contains(&x) && (0.0..=1.).contains(&y) => {
+            Event::Move { x, y, .. } if (0.0..=1.).contains(&x) && (0.0..=1.).contains(&y) => {
                 platform::position(x, y, self.buttons.first().copied())
             }
-            Event::Button { button: b, down } if b <= 2 => {
+            Event::Button {
+                button: b, down, ..
+            } if b <= 2 => {
                 let changed = if down {
                     self.buttons.insert(b)
                 } else {
@@ -106,7 +184,7 @@ fn keycode(code: &str) -> Option<u16> {
     };
     Some(if cfg!(windows) { pair.1 } else { pair.0 })
 }
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod platform {
     use std::ffi::c_void;
     type Ptr = *mut c_void;
@@ -150,8 +228,24 @@ mod platform {
         unsafe { post(CGEventCreateKeyboardEvent(NIL, k, d)) }
     }
     pub fn position(x: f64, y: f64, b: Option<u8>) {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static BOUNDS: Mutex<Option<(u32, Point, Instant)>> = Mutex::new(None);
         unsafe {
-            let s = CGDisplayBounds(CGMainDisplayID()).size;
+            let id = CGMainDisplayID();
+            let s = {
+                let mut cache = BOUNDS.lock().unwrap();
+                match *cache {
+                    Some((cid, size, at)) if cid == id && at.elapsed() < Duration::from_millis(500) => {
+                        size
+                    }
+                    _ => {
+                        let size = CGDisplayBounds(id).size;
+                        *cache = Some((id, size, Instant::now()));
+                        size
+                    }
+                }
+            };
             let p = Point {
                 x: x * (s.x - 1.),
                 y: y * (s.y - 1.),
@@ -186,7 +280,7 @@ mod platform {
         unsafe { post(CGEventCreateScrollWheelEvent(NIL, 1, 1, d)) }
     }
 }
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 mod platform {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     pub fn ready() -> bool {
@@ -218,7 +312,7 @@ mod platform {
         unsafe { mouse_event(MOUSEEVENTF_WHEEL, 0, 0, d * 120, 0) }
     }
 }
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(all(not(any(windows, target_os = "macos")), not(test)))]
 mod platform {
     pub fn ready() -> bool {
         false
@@ -228,4 +322,78 @@ mod platform {
     pub fn position(_: f64, _: f64, _: Option<u8>) {}
     pub fn scroll(_: i32) {}
 }
+#[cfg(test)]
+mod platform {
+    use std::cell::RefCell;
+    thread_local! {
+        pub static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    pub fn ready() -> bool {
+        true
+    }
+    pub fn key(k: u16, d: bool) {
+        LOG.with(|l| l.borrow_mut().push(format!("key:{k}:{d}")));
+    }
+    pub fn button(b: u8, d: bool) {
+        LOG.with(|l| l.borrow_mut().push(format!("btn:{b}:{d}")));
+    }
+    pub fn position(x: f64, y: f64, b: Option<u8>) {
+        LOG.with(|l| l.borrow_mut().push(format!("pos:{x:.2},{y:.2}:{b:?}")));
+    }
+    pub fn scroll(d: i32) {
+        LOG.with(|l| l.borrow_mut().push(format!("scroll:{d}")));
+    }
+}
 pub use platform::ready;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_pass_packet_enforces_seq_and_channel() {
+        platform::LOG.with(|l| l.borrow_mut().clear());
+        let mut c = Controls::default();
+        // First move with seq=5 advances last_seq and moves pointer.
+        c.apply_packet(true, br#"{"kind":"move","x":0.5,"y":0.5,"seq":5}"#);
+        assert_eq!(c.last_seq, 5);
+        // Stale move seq=3 is ignored.
+        c.apply_packet(true, br#"{"kind":"move","x":0.1,"y":0.1,"seq":3}"#);
+        assert_eq!(c.last_seq, 5);
+        // Out-of-bounds move is ignored and does not advance last_seq.
+        c.apply_packet(true, br#"{"kind":"move","x":1.5,"y":0.2,"seq":9}"#);
+        assert_eq!(c.last_seq, 5);
+        // Button on moving channel is ignored.
+        c.apply_packet(
+            true,
+            br#"{"kind":"button","button":0,"down":true,"x":0.4,"y":0.4,"seq":7}"#,
+        );
+        assert!(c.buttons.is_empty());
+        assert_eq!(c.last_seq, 5);
+        // Button on reliable channel moves cursor first, then clicks.
+        c.apply_packet(
+            false,
+            br#"{"kind":"button","button":0,"down":true,"x":0.4,"y":0.4,"seq":7}"#,
+        );
+        assert!(c.buttons.contains(&0));
+        assert_eq!(c.last_seq, 7);
+        // Button release with older seq still releases the button without moving cursor or rewinding seq.
+        c.apply_packet(
+            false,
+            br#"{"kind":"button","button":0,"down":false,"x":0.1,"y":0.1,"seq":6}"#,
+        );
+        assert!(!c.buttons.contains(&0));
+        assert_eq!(c.last_seq, 7);
+        platform::LOG.with(|l| {
+            assert_eq!(
+                *l.borrow(),
+                vec![
+                    "pos:0.50,0.50:None",
+                    "pos:0.40,0.40:None",
+                    "btn:0:true",
+                    "btn:0:false",
+                ]
+            );
+        });
+    }
+}

@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     ptr::{null, null_mut},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use windows_sys::Win32::{
@@ -15,6 +16,10 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const FRAME_READY: u32 = WM_APP + 1;
+const EVENT_READY: u32 = WM_APP + 2;
+const TIMER_TICK: usize = 1;
+const TIMER_MOVE: usize = 2;
+const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 const BLUE: u32 = 0xeb6325;
 const INK: u32 = 0x261c17;
 const MUTED: u32 = 0x7c726b;
@@ -56,6 +61,8 @@ struct App {
     control: bool,
     focused: bool,
     seq: u64,
+    last_move: Option<Instant>,
+    pending_move: Option<(f64, f64)>,
     area: RECT,
     renderer: Option<Renderer>,
     software: bool,
@@ -194,6 +201,8 @@ impl App {
             control: false,
             focused: false,
             seq: 0,
+            last_move: None,
+            pending_move: None,
             area: RECT::default(),
             renderer: None,
             software: false,
@@ -478,6 +487,9 @@ impl App {
         self.focused = false;
         self.control = false;
         self.seq = 0;
+        self.last_move = None;
+        self.pending_move = None;
+        KillTimer(self.hwnd, TIMER_MOVE);
         self.renderer = None;
         self.software = false;
         self.bgra.clear();
@@ -505,17 +517,28 @@ impl App {
             None
         };
         let cloud = Cloud::new()?;
-        let (tx, events) = mpsc::unbounded_channel();
+        let (tx, mut raw_events) = mpsc::unbounded_channel();
+        let (ui_tx, events) = mpsc::unbounded_channel();
         let (actions, rx) = mpsc::channel(200);
         let (send, frames) = watch::channel(None);
         let (stop, signal) = watch::channel(false);
-        // Wake the window immediately on new video. The watch channel keeps only the newest frame.
+        // Wake the window immediately on new video or control events without waiting for WM_TIMER.
         let mut ready = frames.clone();
         let window = self.hwnd as usize;
         self.rt.spawn(async move {
             while ready.changed().await.is_ok() {
                 unsafe {
                     PostMessageW(window as HWND, FRAME_READY, 0, 0);
+                }
+            }
+        });
+        self.rt.spawn(async move {
+            while let Some(ev) = raw_events.recv().await {
+                if ui_tx.send(ev).is_err() {
+                    break;
+                }
+                unsafe {
+                    PostMessageW(window as HWND, EVENT_READY, 0, 0);
                 }
             }
         });
@@ -690,11 +713,26 @@ impl App {
         }
     }
     unsafe fn release(&mut self) {
+        self.pending_move = None;
+        KillTimer(self.hwnd, TIMER_MOVE);
         if self.focused {
             self.focused = false;
             self.input(false, json!({"kind":"reset"}));
             ReleaseCapture();
             self.repaint();
+        }
+    }
+    unsafe fn flush_pending_move(&mut self) {
+        KillTimer(self.hwnd, TIMER_MOVE);
+        if let Some((x, y)) = self.pending_move.take() {
+            if self.control && self.focused {
+                self.seq += 1;
+                self.last_move = Some(Instant::now());
+                self.input(
+                    true,
+                    json!({"kind":"move","x":x,"y":y,"seq":self.seq}),
+                );
+            }
         }
     }
     unsafe fn mouse(&mut self, msg: u32, w: usize, l: isize) {
@@ -724,17 +762,44 @@ impl App {
             return;
         }
         let moving = msg == WM_MOUSEMOVE;
+        let norm = |z: i32, n: i32| (z as f64 / n.max(1) as f64).clamp(0., 1.);
+        let nx = norm(x - r.left, r.right - r.left);
+        let ny = norm(y - r.top, r.bottom - r.top);
+        if moving {
+            let now = Instant::now();
+            if self
+                .last_move
+                .is_none_or(|prev| now.duration_since(prev) >= MOVE_INTERVAL)
+            {
+                self.pending_move = None;
+                KillTimer(self.hwnd, TIMER_MOVE);
+                self.last_move = Some(now);
+                self.seq += 1;
+                self.input(true, json!({"kind":"move","x":nx,"y":ny,"seq":self.seq}));
+            } else {
+                let schedule = self.pending_move.is_none();
+                self.pending_move = Some((nx, ny));
+                if schedule {
+                    SetTimer(self.hwnd, TIMER_MOVE, MOVE_INTERVAL.as_millis() as u32, None);
+                }
+            }
+            return;
+        }
+        self.pending_move = None;
+        KillTimer(self.hwnd, TIMER_MOVE);
         let button = match msg {
             WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
             WM_MBUTTONDOWN | WM_MBUTTONUP => 1,
             _ => 2,
         };
-        if !moving && !down {
+        if !down {
             ReleaseCapture();
         }
         self.seq += 1;
-        let norm = |z: i32, n: i32| (z as f64 / n.max(1) as f64).clamp(0., 1.);
-        self.input(moving,json!({"kind":if moving{"move"}else{"button"},"x":norm(x-r.left,r.right-r.left),"y":norm(y-r.top,r.bottom-r.top),"seq":self.seq,"button":button,"down":down}));
+        self.input(
+            false,
+            json!({"kind":"button","x":nx,"y":ny,"seq":self.seq,"button":button,"down":down}),
+        );
     }
 }
 unsafe fn label(h: HWND) -> String {
@@ -861,7 +926,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.present();
                 }
             }
-            WM_TIMER | FRAME_READY => a.tick(),
+            WM_TIMER if w == TIMER_MOVE => a.flush_pending_move(),
+            WM_TIMER | FRAME_READY | EVENT_READY => a.tick(),
             WM_COMMAND if (1..=5).contains(&(w & 65535)) && w >> 16 == 0 => {
                 if let Err(e) = a.act(w & 65535) {
                     a.note = e.to_string();
@@ -976,7 +1042,7 @@ pub fn run() {
         WTSRegisterSessionNotification(hwnd, 0);
         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x7b);
         ShowWindow(hwnd, SW_SHOWNORMAL);
-        SetTimer(hwnd, 1, 60, None);
+        SetTimer(hwnd, TIMER_TICK, 250, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if msg.hwnd == edit && msg.message == WM_KEYDOWN && msg.wParam == 13 {

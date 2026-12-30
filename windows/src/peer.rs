@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use webrtc::{
     api::{
         APIBuilder, interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
@@ -29,12 +29,15 @@ use webrtc::{
 };
 pub struct Peer {
     pub relay: bool,
+    public: bool,
     pub pc: Arc<RTCPeerConnection>,
     pub ctrl: Arc<RTCDataChannel>,
     pub motion: Arc<RTCDataChannel>,
     pub incoming: mpsc::Receiver<(bool, Bytes)>,
     pub screen: Arc<TrackLocalStaticSample>,
     pub remote: mpsc::Receiver<Arc<TrackRemote>>,
+    opened_notify: Arc<Notify>,
+    candidate_notify: Arc<Notify>,
 }
 fn codec(profile: &str) -> RTCRtpCodecCapability {
     RTCRtpCodecCapability {
@@ -145,6 +148,22 @@ impl Peer {
                 }),
             )
             .await?;
+        let opened_notify = Arc::new(Notify::new());
+        let candidate_notify = Arc::new(Notify::new());
+        {
+            let notify = opened_notify.clone();
+            pc.on_peer_connection_state_change(Box::new(move |_| {
+                notify.notify_waiters();
+                Box::pin(async {})
+            }));
+        }
+        {
+            let notify = candidate_notify.clone();
+            pc.on_ice_candidate(Box::new(move |_| {
+                notify.notify_waiters();
+                Box::pin(async {})
+            }));
+        }
         let (tx, incoming) = mpsc::channel(512);
         for (is_move, ch) in [(false, &ctrl), (true, &motion)] {
             let tx = tx.clone();
@@ -152,6 +171,11 @@ impl Peer {
                 if msg.data.len() <= 256 {
                     let _ = tx.try_send((is_move, msg.data));
                 }
+                Box::pin(async {})
+            }));
+            let notify = opened_notify.clone();
+            ch.on_open(Box::new(move || {
+                notify.notify_waiters();
                 Box::pin(async {})
             }));
         }
@@ -181,12 +205,15 @@ impl Peer {
         }
         Ok(Self {
             relay,
+            public,
             pc,
             ctrl,
             motion,
             incoming,
             screen,
             remote,
+            opened_notify,
+            candidate_notify,
         })
     }
     pub async fn local(&self, host: bool) -> Result<String> {
@@ -197,11 +224,33 @@ impl Peer {
         };
         let mut gathered = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(desc).await?;
-        let _ = tokio::time::timeout(
-            Duration::from_secs(if self.relay { 10 } else { 6 }),
-            gathered.recv(),
-        )
-        .await;
+        let max_wait = Duration::from_secs(if self.relay { 10 } else { 6 });
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let needle = if self.relay { " typ relay" } else { " typ srflx" };
+        let mut mapped_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            if self.public && mapped_deadline.is_none() {
+                if let Some(local) = self.pc.local_description().await {
+                    if local.sdp.contains(needle) {
+                        // Allow a short window for extra interface candidates, matching macOS.
+                        mapped_deadline = Some(
+                            (tokio::time::Instant::now() + Duration::from_millis(500))
+                                .min(deadline),
+                        );
+                    }
+                }
+            }
+            let stop_at = mapped_deadline.unwrap_or(deadline);
+            if tokio::time::Instant::now() >= stop_at {
+                break;
+            }
+            let notified = self.candidate_notify.notified();
+            tokio::select! {
+                _ = gathered.recv() => break,
+                _ = notified => {}
+                _ = tokio::time::sleep_until(stop_at) => break,
+            }
+        }
         let sdp = self
             .pc
             .local_description()
@@ -221,7 +270,9 @@ impl Peer {
         Ok(())
     }
     pub async fn opened(&self) -> Result<()> {
-        for _ in 0..350 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+        loop {
+            let notified = self.opened_notify.notified();
             if self.ctrl.ready_state() == RTCDataChannelState::Open
                 && self.motion.ready_state() == RTCDataChannelState::Open
             {
@@ -234,9 +285,15 @@ impl Peer {
                 ),
                 "Connection closed"
             );
-            tokio::time::sleep(Duration::from_millis(100)).await
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(anyhow!("Connection timed out"));
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(250).min(deadline - now)) => {}
+            }
         }
-        Err(anyhow!("Connection timed out"))
     }
     pub async fn send(&self, moving: bool, data: Bytes) -> Result<()> {
         let ch = if moving { &self.motion } else { &self.ctrl };
