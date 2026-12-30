@@ -645,17 +645,21 @@ impl App {
             if r.right < 1 || r.bottom <= 52 {
                 return;
             }
-            let scale = (r.right as f64 / f.w as f64).min((r.bottom - 52) as f64 / f.h as f64);
-            let (w, h) = ((scale * f.w as f64) as i32, (scale * f.h as f64) as i32);
+            let (w, h) = fit_video(r.right, r.bottom - 52, f.w, f.h);
             self.area = bounds((r.right - w) / 2, (r.bottom + 52 - h) / 2, w, h);
             place(self.video, self.area);
         }
     }
     unsafe fn present(&mut self) {
         let Some(f) = &self.last else { return };
-        if IsIconic(self.hwnd) != 0 {
+        if IsIconic(self.hwnd) != 0 || self.page != Page::View {
             return;
         }
+        let r = rect(self.video);
+        if r.right <= 0 || r.bottom <= 0 {
+            return;
+        }
+        let viewport = (r.right as u32, r.bottom as u32);
         if self
             .renderer
             .as_ref()
@@ -665,9 +669,9 @@ impl App {
         }
         if !self.software {
             if self.renderer.is_none() {
-                self.renderer = Renderer::new(self.video, f).ok();
+                self.renderer = Renderer::new(self.video, f, viewport).ok();
             }
-            if self.renderer.as_ref().is_some_and(|r| r.show(f).is_ok()) {
+            if self.renderer.as_mut().is_some_and(|r| r.show(f, viewport).is_ok()) {
                 return;
             }
             self.renderer = None;
@@ -675,7 +679,6 @@ impl App {
         }
         f.to_bgra(&mut self.bgra);
         let dc = GetDC(self.video);
-        let r = rect(self.video);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as _,
@@ -808,6 +811,22 @@ unsafe fn label(h: HWND) -> String {
     let n = GetWindowTextW(h, buf.as_mut_ptr(), 160);
     String::from_utf16_lossy(&buf[..n as usize])
 }
+fn fit_video(width: i32, height: i32, source_w: u32, source_h: u32) -> (i32, i32) {
+    let scale = (width as f64 / source_w as f64).min(height as f64 / source_h as f64);
+    (
+        ((source_w as f64 * scale).round() as i32).max(1),
+        ((source_h as f64 * scale).round() as i32).max(1),
+    )
+}
+
+#[test]
+fn video_fits_both_axes() {
+    assert_eq!(fit_video(800, 600, 1920, 1080), (800, 450));
+    assert_eq!(fit_video(1200, 600, 640, 480), (800, 600));
+    assert_eq!(fit_video(801, 601, 1080, 1920), (338, 601));
+    assert_eq!(fit_video(1280, 720, 1280, 720), (1280, 720));
+}
+
 fn key(v: usize, flags: isize) -> Option<String> {
     let extended = flags & (1 << 24) != 0;
     let s = match v {
