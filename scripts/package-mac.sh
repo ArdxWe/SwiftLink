@@ -25,6 +25,8 @@ if test -f "$app/Contents/Resources/relay.json"; then
   mv "$app/Contents/Resources/relay.json" target/release/legacy-relay.json
 fi
 unzip -p .cache/mac/M159.zip WebRTC.xcframework/LICENSE > "$app/Contents/Resources/WebRTC-LICENSE"
+cp assets/SwiftLink.icns "$app/Contents/Resources/SwiftLink.icns"
+cp assets/SwiftLink-mark.png "$app/Contents/Resources/SwiftLink-mark.png"
 ditto "target/native/$framework" "$rtc"
 lipo -create target/native/SwiftLink-arm64 target/native/SwiftLink-x86_64 -output "$bin"
 for file in "$bin" "$rtc/WebRTC"; do
@@ -38,6 +40,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>SwiftLink</string>
 <key>CFBundleIdentifier</key><string>local.swiftlink.desktop</string>
 <key>CFBundleExecutable</key><string>SwiftLink</string>
+<key>CFBundleIconFile</key><string>SwiftLink</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>16</string>
 <key>CFBundleShortVersionString</key><string>0.8.4</string>

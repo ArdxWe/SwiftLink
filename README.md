@@ -28,6 +28,7 @@ Native remote desktop for **macOS (14+, Universal)** and **Windows (x64)** built
 | `windows/` | Rust Win32 client, packaging scripts, and cross-platform interop tests |
 | `src/` | Rust in-process keyboard/mouse input library |
 | `cloud/` | Cloudflare Worker signaling service, TURN issuance, and coturn setup |
+| `assets/` | 4K master app icon and generated macOS/Windows icon assets |
 | `scripts/`, `docs/` | Build/packaging scripts and architecture docs |
 
 ## Build & Test

@@ -30,32 +30,37 @@ struct LinkSurface: ViewModifier {
 
 struct BrandMark: View {
   var size: CGFloat = 28
+  private static let markImage: NSImage? =
+    Bundle.main.url(forResource: "SwiftLink-mark", withExtension: "png")
+    .flatMap(NSImage.init(contentsOf:))
+
   var body: some View {
-    let radius = size * 0.28
-    ZStack {
-      RoundedRectangle(cornerRadius: radius, style: .continuous)
-        .fill(
-          LinearGradient(
-            colors: [Color(red: 0.16, green: 0.36, blue: 0.92), Color(red: 0.29, green: 0.24, blue: 0.84)],
-            startPoint: .topLeading, endPoint: .bottomTrailing
+    if let img = Self.markImage {
+      Image(nsImage: img)
+        .resizable()
+        .interpolation(.high)
+        .antialiased(true)
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+    } else {
+      let radius = size * 0.24
+      ZStack {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+          .fill(Color.white)
+          .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+              .stroke(.black.opacity(0.10), lineWidth: 1)
           )
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .stroke(
-              LinearGradient(
-                colors: [.white.opacity(0.32), .clear],
-                startPoint: .top, endPoint: .bottom
-              ),
-              lineWidth: 1
-            )
-        )
-        .shadow(color: Color(red: 0.18, green: 0.32, blue: 0.88).opacity(0.26), radius: 6, y: 3)
-      BrandGlyph()
-        .stroke(.white, style: StrokeStyle(lineWidth: max(1.6, size * 0.072), lineCap: .round, lineJoin: .round))
-        .padding(size * 0.22)
+          .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+        BrandGlyph()
+          .stroke(
+            Color(red: 0.15, green: 0.39, blue: 0.92),
+            style: StrokeStyle(lineWidth: max(1.6, size * 0.075), lineCap: .round, lineJoin: .round)
+          )
+          .padding(size * 0.20)
+      }
+      .frame(width: size, height: size)
     }
-    .frame(width: size, height: size)
   }
 }
 

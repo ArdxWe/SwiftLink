@@ -1,11 +1,11 @@
-SwiftLink  ·  Windows x64  ·  0.3.3 测试版
+SwiftLink  ·  Windows x64  ·  0.3.3
 
-1. 完整解压后双击 SwiftLink.exe。把 ffmpeg.exe 保留在同一目录，使用普通 Windows 帐户运行。
-2. 双方都要升级到 Windows 0.2.0 或 Mac 0.7.0 及以上版本。打开即用，无需账户或配置文件。
-3. 配对需要互联网，请校准系统时间。
-4. 在要被控制的电脑上点「生成连接码」，另一端在 3 分钟内输入 6 位数字，点「连接」。验证两端的校验码完全一致后，共享端选择「仅共享画面」或「共享并允许控制」。号码不同请断开。
-5. 获得控制权后，点击画面操作，Esc 释放键鼠。共享端可随时收回控制。点击「断开」结束。Windows 端还会尝试注册 Ctrl+Shift+F12 快捷键，若被其他程序占用，请用窗口按钮。
+1. Extract the full archive and run SwiftLink.exe (keep ffmpeg.exe in the same folder).
+2. Both peers should run Windows 0.3.3+ or macOS 0.8.4+. No account or manual setup required.
+3. Pairing requires internet access and an accurate system clock.
+4. On the host, click "Generate Code". On the controller, enter the 6-digit code within 3 minutes and click "Join". Verify the PIN matches on both screens, then approve "View Only" or "Allow Control" on the host. Disconnect immediately if the PIN does not match.
+5. Click the remote view to send input, press Esc to release focus, and click "Disconnect" (or Ctrl+Shift+F12) to end.
 
-Windows 10/11 x64，建议更新显卡驱动。Windows 共享端仅支持单显示器。优先 UDP 直连。中继需要 Windows 0.3.3 或 Mac 0.8.4 及以上版本，并由服务端启用。直连失败时自动尝试 TURN 中继。至少一端需为已登记的 Mac，Windows 需能访问 UDP 3478。临时凭证有效期一小时，如中继断开请重新配对。共享需要人在场确认。暂不支持音频、文件传输、局域网设备绑定或无人值守。系统保留快捷键、输入法、管理员窗口可能无法远程操作。
+Requirements: Windows 10/11 x64 (updated GPU drivers recommended). Hosting requires a single display and local approval. Direct UDP is preferred; if direct connection fails and relay is enabled on the server, SwiftLink falls back to TURN relay automatically (UDP 3478, 1-hour ephemeral credentials). Audio, file transfer, LAN pairing, unattended access, and elevated/UAC windows are not supported.
 
-本构建尚未签名。若遇到系统安全提示，请先核对来源和校验值。视频组件的许可证和来源见 licenses 目录。
+Note: This build is unsigned. Verify the source and checksum if Windows shows a security prompt. Third-party licenses are included in the licenses folder.
