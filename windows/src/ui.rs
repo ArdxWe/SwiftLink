@@ -778,7 +778,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 item.hDC,
                 item.rcItem,
                 if white {
-                    if item.CtlID == 5 && item.rcItem.right < 100 {
+                    if item.CtlID == 5 && item.rcItem.right <= 100 {
                         0x201910
                     } else {
                         BG
