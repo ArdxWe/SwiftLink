@@ -1,6 +1,6 @@
 // Native UI and WebRTC run in the same process. No local control port.
 mod input;
-use input::{Controls, Event};
+use input::Controls;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,7 @@ pub extern "C" fn sl_end(id: u64) {
     }
 }
 
-fn dispatch(active: &mut Option<Grant>, id: u64, event: Option<Event>) -> bool {
+fn dispatch(active: &mut Option<Grant>, id: u64, packet: Option<(bool, &[u8])>) -> bool {
     let Some(g) = active else { return false };
     if g.id != id {
         return false;
@@ -65,8 +65,8 @@ fn dispatch(active: &mut Option<Grant>, id: u64, event: Option<Event>) -> bool {
         *active = None;
         return false;
     }
-    if let Some(event) = event {
-        g.controls.apply(event)
+    if let Some((moving, data)) = packet {
+        g.controls.apply_packet(moving, data)
     } else {
         g.seen = Instant::now()
     }
@@ -76,20 +76,17 @@ fn dispatch(active: &mut Option<Grant>, id: u64, event: Option<Event>) -> bool {
 /// # Safety
 /// Caller supplies a readable buffer of length len for this call, or null for a heartbeat.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sl_input(id: u64, ptr: *const u8, len: usize) -> bool {
-    let event = if len == 0 {
+pub unsafe extern "C" fn sl_input(id: u64, ptr: *const u8, len: usize, moving: bool) -> bool {
+    let packet = if len == 0 {
         None
     } else {
         if ptr.is_null() || len > 256 {
             return false;
         }
         let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let Ok(event) = serde_json::from_slice(data) else {
-            return false;
-        };
-        Some(event)
+        Some((moving, data))
     };
-    dispatch(&mut ACTIVE.lock().unwrap(), id, event)
+    dispatch(&mut ACTIVE.lock().unwrap(), id, packet)
 }
 #[test]
 fn requires_recent_authorization() {
@@ -101,7 +98,13 @@ fn requires_recent_authorization() {
         controls: Controls::default(),
     });
     assert!(!dispatch(&mut s, 2, None));
-    assert!(dispatch(&mut s, 1, Some(Event::Reset)));
+    assert!(dispatch(&mut s, 1, Some((false, br#"{"kind":"reset"}"#))));
+    // Moving channel ignores non-move payloads without breaking authorization.
+    assert!(dispatch(
+        &mut s,
+        1,
+        Some((true, br#"{"kind":"key","code":"KeyA","down":true}"#))
+    ));
     s.as_mut().unwrap().seen = Instant::now() - TTL;
     assert!(!dispatch(&mut s, 1, None));
     assert!(s.is_none());

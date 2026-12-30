@@ -40,7 +40,6 @@ import WebRTC
   private var deadline = Date.distantFuture
   private var grant: UInt64 = 0
   private var lastBeat = Date()
-  private var lastSeq = 0
   private var limit = 0
   private var remoteMode: String?
   private var display = CGDirectDisplayID()
@@ -109,7 +108,6 @@ import WebRTC
     control = false
     canSwitch = false
     remoteMode = nil
-    lastSeq = 0
     limit = 0
   }
   private func run(_ block: @escaping (Peer, Pairing) async throws -> Void) {
@@ -392,7 +390,7 @@ import WebRTC
       DispatchQueue.main.async { if let p, self?.peer === p { self?.end("Screen capture stopped") } }
     }
     run { [self] p, _ in
-      try await desktop.start(screen, mode: mode)
+      try await desktop.start(screen, mode: p.activeMode)
       try Task.checkCancellation()
       lastBeat = Date()
       deadline = .distantFuture
@@ -467,29 +465,8 @@ import WebRTC
       if grant != 0 && !desktop.send(grant, Data()) { setControl(false) }
       return
     }
-    guard grant != 0, let e = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let kind = e["kind"] as? String
-    else { return }
-    if move && kind != "move" { return }
-    if kind == "move" || kind == "button" {
-      guard let seq = e["seq"] as? Int, let x = e["x"] as? Double, let y = e["y"] as? Double,
-        (0...1).contains(x), (0...1).contains(y)
-      else { return }
-      if seq > lastSeq {
-        lastSeq = seq
-        if kind == "button",
-          let point = try? JSONSerialization.data(withJSONObject: ["kind": "move", "x": x, "y": y])
-        {
-          inject(point)
-        }
-      } else if kind == "move" {
-        return
-      }
-    }
-    inject(data)
-  }
-  private func inject(_ data: Data) {
-    let accepted = desktop.send(grant, data)
+    guard grant != 0 else { return }
+    let accepted = desktop.send(grant, data, move: move)
     if !accepted { end("Input authorization invalid") }
   }
   func input(_ object: [String: Any]) {

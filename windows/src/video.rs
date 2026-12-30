@@ -1,9 +1,10 @@
 use crate::Event;
 use anyhow::{Context, Result, bail, ensure};
+use bytes::BytesMut;
 use std::{
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -300,7 +301,7 @@ fn ffmpeg() -> Result<Command> {
 // FFmpeg inserts access-unit delimiters. Wait only until the next delimiter, not a full GOP.
 #[derive(Default)]
 struct Units {
-    buf: Vec<u8>,
+    buf: BytesMut,
     scan: usize,
     started: bool,
 }
@@ -320,15 +321,14 @@ impl Units {
                     i
                 };
                 self.scan -= cut;
-                let next = self.buf.split_off(cut);
-                return Some(std::mem::replace(&mut self.buf, next).into());
+                return Some(self.buf.split_to(cut).freeze());
             }
         }
         None
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pipeline {
     /// Zero-copy D3D11 capture (+ optional GPU `scale_d3d11`) straight into NVENC or AMF.
     D3d11Gpu,
@@ -336,6 +336,60 @@ enum Pipeline {
     QsvGpu,
     /// Fallback CPU readback/scale to NV12 (also used for GDI + libx264).
     CpuScale,
+}
+
+static CACHED_ENCODER: Mutex<Option<(&'static str, Pipeline)>> = Mutex::new(None);
+
+fn primary_gpu_vendor() -> Option<u32> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        return Some(desc.VendorId);
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn ordered_candidates(
+    vendor_id: Option<u32>,
+    cached: Option<(&'static str, Pipeline)>,
+) -> Vec<(&'static str, Pipeline)> {
+    const NVIDIA: &[(&str, Pipeline)] = &[
+        ("h264_nvenc", Pipeline::D3d11Gpu),
+        ("h264_nvenc", Pipeline::CpuScale),
+    ];
+    const INTEL: &[(&str, Pipeline)] = &[
+        ("h264_qsv", Pipeline::QsvGpu),
+        ("h264_qsv", Pipeline::CpuScale),
+    ];
+    const AMD: &[(&str, Pipeline)] = &[
+        ("h264_amf", Pipeline::D3d11Gpu),
+        ("h264_amf", Pipeline::CpuScale),
+    ];
+    let groups: [&[(&str, Pipeline)]; 3] = match vendor_id {
+        Some(0x8086) => [INTEL, NVIDIA, AMD],
+        Some(0x1002) | Some(0x1022) => [AMD, NVIDIA, INTEL],
+        _ => [NVIDIA, INTEL, AMD],
+    };
+    let mut out = Vec::with_capacity(7);
+    if let Some(hit) = cached {
+        out.push(hit);
+    }
+    for group in groups {
+        for &item in group {
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    let fallback = ("libx264", Pipeline::CpuScale);
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+    out
 }
 
 fn fit_even(w: u32, h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
@@ -511,18 +565,12 @@ pub async fn capture(
 ) -> Result<()> {
     let (cap_w, cap_h) = if relay { (1920, 1080) } else { (2560, 1440) };
     let target_size = primary_display_size().and_then(|(w, h)| fit_even(w, h, cap_w, cap_h));
-    let mut candidates: Vec<(&str, Pipeline)> = Vec::new();
-    if desktop {
-        candidates.push(("h264_nvenc", Pipeline::D3d11Gpu));
-        candidates.push(("h264_nvenc", Pipeline::CpuScale));
-        candidates.push(("h264_qsv", Pipeline::QsvGpu));
-        candidates.push(("h264_qsv", Pipeline::CpuScale));
-        candidates.push(("h264_amf", Pipeline::D3d11Gpu));
-        candidates.push(("h264_amf", Pipeline::CpuScale));
-        candidates.push(("libx264", Pipeline::CpuScale));
+    let candidates = if desktop {
+        let cached = *CACHED_ENCODER.lock().unwrap();
+        ordered_candidates(primary_gpu_vendor(), cached)
     } else {
-        candidates.push(("libx264", Pipeline::CpuScale));
-    }
+        vec![("libx264", Pipeline::CpuScale)]
+    };
 
     for (name, pipeline) in candidates {
         let mut child = encoder(name, pipeline, desktop, relay, target_size)?
@@ -549,6 +597,10 @@ pub async fn capture(
             ensure!(units.buf.len() < 8_000_000, "Encoded frame too large");
             while let Some(data) = units.pop() {
                 if !running {
+                    // Cache only preferred GPU pipelines so a transient fallback cannot pin later sessions.
+                    if desktop && pipeline != Pipeline::CpuScale {
+                        *CACHED_ENCODER.lock().unwrap() = Some((name, pipeline));
+                    }
                     let label = match name {
                         "h264_nvenc" => "NVIDIA NVENC",
                         "h264_qsv" => "Intel Quick Sync",
@@ -716,13 +768,13 @@ pub async fn display(
     };
     let feed = async {
         let mut builder = SampleBuilder::new(128, H264Packet::default(), 90000)
-            .with_max_time_delay(Duration::from_millis(75));
+            .with_max_time_delay(Duration::from_millis(35));
         let mut last = tokio::time::Instant::now();
         loop {
             let (pkt, _) = track.read_rtp().await?;
             builder.push(pkt);
             while let Some(s) = builder.pop() {
-                if s.prev_dropped_packets > 0 && last.elapsed() > Duration::from_millis(400) {
+                if s.prev_dropped_packets > 0 && last.elapsed() > Duration::from_millis(200) {
                     let _=pc.write_rtcp(&[Box::new(webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication{sender_ssrc:0,media_ssrc:track.ssrc()})]).await;
                     last = tokio::time::Instant::now();
                 }
@@ -774,6 +826,35 @@ mod tests {
         let mut data = vec![0, 0, 0, 1];
         data.extend_from_slice(sps);
         data
+    }
+
+    #[test]
+    fn prioritizes_encoder_by_gpu_vendor_and_cache() {
+        let intel = ordered_candidates(Some(0x8086), None);
+        assert_eq!(intel[0], ("h264_qsv", Pipeline::QsvGpu));
+        let amd = ordered_candidates(Some(0x1002), None);
+        assert_eq!(amd[0], ("h264_amf", Pipeline::D3d11Gpu));
+        let cached = ordered_candidates(Some(0x10DE), Some(("h264_qsv", Pipeline::CpuScale)));
+        assert_eq!(cached[0], ("h264_qsv", Pipeline::CpuScale));
+        assert_eq!(cached.len(), 7);
+    }
+
+    #[test]
+    fn splits_annexb_access_units_without_losing_bytes() {
+        let mut units = Units::default();
+        units.buf.extend_from_slice(&[
+            0, 0, 0, 1, 0x09, 0x10, 0x65, 0xaa, 0, 0, 0, 1, 0x09, 0x30, 0x41, 0xbb, 0, 0, 0, 1,
+            0x09, 0x30,
+        ]);
+        assert_eq!(
+            units.pop().unwrap().as_ref(),
+            &[0, 0, 0, 1, 0x09, 0x10, 0x65, 0xaa]
+        );
+        assert_eq!(
+            units.pop().unwrap().as_ref(),
+            &[0, 0, 0, 1, 0x09, 0x30, 0x41, 0xbb]
+        );
+        assert!(units.pop().is_none());
     }
 
     #[test]

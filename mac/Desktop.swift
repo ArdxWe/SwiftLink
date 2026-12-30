@@ -14,6 +14,9 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   var track: RTCVideoTrack?
   var size = CGSize.zero
   var seq = 0
+  var lastMoveTime: CFTimeInterval = 0
+  var pendingMove: (x: Double, y: Double)?
+  var moveFlush: DispatchWorkItem?
   var area: NSTrackingArea?
   var keys = Set<UInt16>()
   var observer: NSObjectProtocol?
@@ -36,9 +39,25 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   }
   required init?(coder: NSCoder) { nil }
   func detach() {
+    cancelPendingMove()
     if let observer { NotificationCenter.default.removeObserver(observer) }
     track?.remove(renderer)
     track = nil
+  }
+  private func cancelPendingMove() {
+    moveFlush?.cancel()
+    moveFlush = nil
+    pendingMove = nil
+  }
+  private func flushMove(_ x: Double, _ y: Double, at now: CFTimeInterval) {
+    lastMoveTime = now
+    seq += 1
+    session?.input(["kind": "move", "seq": seq, "x": x, "y": y])
+  }
+  private func flushPendingMove() {
+    guard let pos = pendingMove else { return }
+    cancelPendingMove()
+    flushMove(pos.x, pos.y, at: CACurrentMediaTime())
   }
   nonisolated func videoView(_ videoView: RTCVideoRenderer, didChangeVideoSize size: CGSize) {
     DispatchQueue.main.async { [weak self] in
@@ -74,17 +93,36 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
       if down == false { reset() }
       return
     }
-    seq += 1
-    var msg: [String: Any] = [
-      "kind": "move", "seq": seq, "x": (p.x - r.minX) / r.width, "y": (p.y - r.minY) / r.height,
-    ]
+    let x = Double((p.x - r.minX) / r.width)
+    let y = Double((p.y - r.minY) / r.height)
     if let down {
+      cancelPendingMove()
       if down { window?.makeFirstResponder(self) }
-      msg["kind"] = "button"
-      msg["button"] = e.buttonNumber == 1 ? 2 : e.buttonNumber == 2 ? 1 : 0
-      msg["down"] = down
+      seq += 1
+      let btn = e.buttonNumber == 1 ? 2 : e.buttonNumber == 2 ? 1 : 0
+      session?.input(["kind": "button", "seq": seq, "x": x, "y": y, "button": btn, "down": down])
+      return
     }
-    session?.input(msg)
+    // Coalesce high-polling-rate pointer moves to ~120 Hz while guaranteeing final position delivery.
+    let now = CACurrentMediaTime()
+    let minInterval = 0.008
+    if now - lastMoveTime >= minInterval {
+      cancelPendingMove()
+      flushMove(x, y, at: now)
+    } else {
+      pendingMove = (x, y)
+      if moveFlush == nil {
+        let delay = max(0.001, minInterval - (now - lastMoveTime))
+        let item = DispatchWorkItem { [weak self] in
+          guard let self, let pos = self.pendingMove else { return }
+          self.pendingMove = nil
+          self.moveFlush = nil
+          self.flushMove(pos.x, pos.y, at: CACurrentMediaTime())
+        }
+        moveFlush = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+      }
+    }
   }
   override func mouseDown(with e: NSEvent) { pointer(e, true) }
   override func mouseUp(with e: NSEvent) { pointer(e, false) }
@@ -99,6 +137,7 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   override func scrollWheel(with e: NSEvent) {
     guard renderer.frame.contains(convert(e.locationInWindow, from: nil)), e.scrollingDeltaY != 0
     else { return }
+    flushPendingMove()
     session?.input(["kind": "scroll", "delta": e.scrollingDeltaY > 0 ? 1 : -1])
   }
   private static let codes: [UInt16: String] = {
@@ -123,6 +162,7 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   }()
   private func key(_ e: NSEvent, _ down: Bool) {
     guard let name = Self.codes[e.keyCode] else { return }
+    flushPendingMove()
     if down { keys.insert(e.keyCode) } else { keys.remove(e.keyCode) }
     session?.input(["kind": "key", "code": name, "down": down])
   }
@@ -136,6 +176,7 @@ final class RemoteView: NSView, RTCVideoViewDelegate {
   override func keyUp(with e: NSEvent) { key(e, false) }
   override func flagsChanged(with e: NSEvent) { key(e, !keys.contains(e.keyCode)) }
   func reset() {
+    cancelPendingMove()
     keys.removeAll()
     session?.input(["kind": "reset"])
   }

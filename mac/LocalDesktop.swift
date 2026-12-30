@@ -21,7 +21,9 @@ import AppKit
   func start(_ screen: Screen, mode: Mode) async throws { try await screen.start(mode) }
   func grant() -> UInt64 { sl_grant() }
   func revoke(_ id: UInt64) { sl_end(id) }
-  func send(_ id: UInt64, _ data: Data) -> Bool {
-    data.withUnsafeBytes { sl_input(id, $0.bindMemory(to: UInt8.self).baseAddress, data.count) }
+  func send(_ id: UInt64, _ data: Data, move: Bool = false) -> Bool {
+    data.withUnsafeBytes {
+      sl_input(id, $0.bindMemory(to: UInt8.self).baseAddress, data.count, move)
+    }
   }
 }

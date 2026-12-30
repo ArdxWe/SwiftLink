@@ -129,12 +129,13 @@ private final class Counter: NSObject, RTCVideoRenderer {
     return trusted ? 1 : 0
   }
   override func revoke(_ id: UInt64) { active = false }
-  override func send(_ id: UInt64, _ data: Data) -> Bool {
+  override func send(_ id: UInt64, _ data: Data, move: Bool = false) -> Bool {
     guard active, id == 1 else { return false }
     if data.isEmpty { return true }
     guard let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       let kind = msg["kind"] as? String
     else { return false }
+    if move && kind != "move" { return false }
     events.append(kind)
     return true
   }

@@ -1,6 +1,6 @@
 use crate::{
     Action, Event,
-    input::{self, Controls},
+    input::Controls,
     pair::{Cloud, Pair},
     peer::Peer,
     video::{self, Frame},
@@ -19,7 +19,6 @@ pub type Frames = watch::Sender<Option<Arc<Frame>>>;
 struct Grant {
     control: bool,
     keys: Controls,
-    seq: u64,
 }
 impl Drop for Grant {
     fn drop(&mut self) {
@@ -31,35 +30,7 @@ impl Grant {
         if !self.control {
             return;
         }
-        let Ok(e) = serde_json::from_slice::<input::Event>(data) else {
-            return;
-        };
-        if moving && !matches!(e, input::Event::Move { .. }) {
-            return;
-        }
-        if matches!(e, input::Event::Button { .. } | input::Event::Move { .. }) {
-            #[derive(serde::Deserialize)]
-            struct Position {
-                x: f64,
-                y: f64,
-                seq: u64,
-            }
-            let Ok(p) = serde_json::from_slice::<Position>(data) else {
-                return;
-            };
-            if !(0.0..=1.).contains(&p.x) || !(0.0..=1.).contains(&p.y) {
-                return;
-            }
-            if p.seq > self.seq {
-                self.seq = p.seq;
-                if matches!(e, input::Event::Button { .. }) {
-                    self.keys.apply(input::Event::Move { x: p.x, y: p.y });
-                }
-            } else if moving {
-                return;
-            }
-        }
-        self.keys.apply(e)
+        self.keys.apply_packet(moving, data);
     }
 }
 async fn pair(
@@ -154,7 +125,6 @@ async fn connected(
     let mut grant = Grant {
         control: false,
         keys: Controls::default(),
-        seq: 0,
     };
     let mut started = false;
     let mut video_started = false;
@@ -194,7 +164,7 @@ async fn connected(
                    tasks.spawn(video::capture(p.screen.clone(),ev.clone(),!synthetic,p.relay));
                }
                #[cfg(windows)]
-               ensure!(!enabled || input::ready(),"Remote input unavailable");
+               ensure!(!enabled || crate::input::ready(),"Remote input unavailable");
                grant.keys.reset();grant.control=enabled;
                p.send(false,Bytes::from_static(if enabled{b"control"}else{b"view"})).await?;
                ev.send(Event::Sharing(enabled))?;

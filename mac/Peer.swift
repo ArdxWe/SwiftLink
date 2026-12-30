@@ -21,6 +21,9 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   let relay: Bool
   let host: Bool
   private let mode: Mode
+  /// Cap TURN relay sessions to 1080p so relays stay responsive without saturating uplink.
+  var activeMode: Mode { relay && mode == .wide ? .full : mode }
+  private var maxBitrate: Int { relay ? min(activeMode.bitrate, 8_000_000) : activeMode.bitrate }
   private var previousBytes = 0
   private var sessionBytes = 0
   let pc: RTCPeerConnection
@@ -95,8 +98,8 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       options.direction = .sendOnly
       let encoding = RTCRtpEncodingParameters()
       encoding.minBitrateBps = NSNumber(value: 500_000)
-      encoding.maxBitrateBps = NSNumber(value: mode.bitrate)
-      encoding.maxFramerate = NSNumber(value: mode.fps)
+      encoding.maxBitrateBps = NSNumber(value: maxBitrate)
+      encoding.maxFramerate = NSNumber(value: activeMode.fps)
       encoding.bitratePriority = 2.0
       encoding.networkPriority = .high
       options.sendEncodings = [encoding]
@@ -162,11 +165,11 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }
   private func applyBitrate() {
     guard host else { return }
-    let start = relay ? min(mode.startBitrate, 5_000_000) : mode.startBitrate
+    let start = relay ? min(activeMode.startBitrate, 5_000_000) : activeMode.startBitrate
     _ = pc.setBweMinBitrateBps(
       NSNumber(value: 500_000),
       currentBitrateBps: NSNumber(value: start),
-      maxBitrateBps: NSNumber(value: mode.bitrate))
+      maxBitrateBps: NSNumber(value: maxBitrate))
   }
   func send(_ data: Data, move: Bool = false) {
     let dc = move ? motion : channel
@@ -186,6 +189,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   private(set) var summary = ""
   func verify() async throws -> Bool {
     if [.failed, .disconnected, .closed].contains(pc.connectionState)
+      || pc.iceConnectionState == .failed
       || channel.readyState == .closed
     {
       throw LinkError("Connection closed")
