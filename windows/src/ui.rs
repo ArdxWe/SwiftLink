@@ -64,6 +64,7 @@ struct App {
     last_move: Option<Instant>,
     pending_move: Option<(f64, f64)>,
     area: RECT,
+    windowed: Option<(isize, WINDOWPLACEMENT)>,
     renderer: Option<Renderer>,
     software: bool,
     bgra: Vec<u8>,
@@ -204,6 +205,7 @@ impl App {
             last_move: None,
             pending_move: None,
             area: RECT::default(),
+            windowed: None,
             renderer: None,
             software: false,
             bgra: Vec::new(),
@@ -239,7 +241,10 @@ impl App {
                 self.button(3, "Join", bounds(x + 215, y + 72, 98, 43));
             }
             Page::View => {
-                self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
+                if self.windowed.is_none() {
+                    self.button(4, "Full screen (F11)", bounds(w - 276, 9, 150, 34));
+                    self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
+                }
                 self.position_video();
             }
             _ => {
@@ -283,11 +288,18 @@ impl App {
             },
         );
         if self.page == Page::View {
+            if self.windowed.is_some() {
+                return;
+            }
+            let size = self
+                .last
+                .as_ref()
+                .map_or_else(String::new, |f| format!("{}×{}   ·   ", f.w, f.h));
             text(
                 dc,
-                bounds(20, 0, w - 145, 51),
+                bounds(20, 0, w - 305, 51),
                 &format!(
-                    "{}   ·   {}",
+                    "{}   ·   {size}{}",
                     self.route,
                     if self.focused {
                         "Controlling   ·   Esc to release"
@@ -352,14 +364,7 @@ impl App {
             rounded(dc, bounds(x - 350, y - 145, 700, 296), WHITE, 32);
             fill(dc, bounds(x, y - 109, 1, 220), BG);
             for (cx, accent, tint, symbol, title, caption) in [
-                (
-                    x - 176,
-                    BLUE,
-                    0xfceee6,
-                    "↑",
-                    "Share",
-                    "Host this PC",
-                ),
+                (x - 176, BLUE, 0xfceee6, "↑", "Share", "Host this PC"),
                 (
                     x + 176,
                     0xd9466d,
@@ -479,7 +484,71 @@ impl App {
         DeleteDC(mem);
         EndPaint(self.hwnd, &ps);
     }
+    unsafe fn leave_fullscreen(&mut self) {
+        if let Some((style, placement)) = self.windowed.take() {
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+            SetWindowPlacement(self.hwnd, &placement);
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    unsafe fn toggle_fullscreen(&mut self) {
+        if self.windowed.is_some() {
+            self.leave_fullscreen();
+        } else {
+            let mut monitor = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.hwnd, &mut placement) == 0
+                || GetMonitorInfoW(
+                    MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut monitor,
+                ) == 0
+            {
+                return;
+            }
+            let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+            self.windowed = Some((style, placement));
+            if IsZoomed(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let r = monitor.rcMonitor;
+            SetWindowLongPtrW(
+                self.hwnd,
+                GWL_STYLE,
+                (style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE) as isize)) | WS_POPUP as isize,
+            );
+            if SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            ) == 0
+            {
+                self.leave_fullscreen();
+            }
+        }
+        SetFocus(self.hwnd);
+        self.layout();
+        self.present();
+    }
     unsafe fn stop(&mut self) {
+        self.leave_fullscreen();
         if let Some(link) = self.link.take() {
             link.stop.send_replace(true);
         }
@@ -567,6 +636,7 @@ impl App {
             return Ok(());
         }
         match (self.page, id) {
+            (Page::View, 4) => self.toggle_fullscreen(),
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {
                 let allow = if id == 4 { !self.control } else { id == 3 };
@@ -605,6 +675,9 @@ impl App {
                     self.control = enabled;
                 }
                 Event::Watching(enabled) => {
+                    if self.page != Page::View {
+                        SetFocus(self.hwnd);
+                    }
                     self.page = Page::View;
                     self.control = enabled;
                     self.focused = false;
@@ -642,11 +715,12 @@ impl App {
     unsafe fn position_video(&mut self) {
         if let Some(f) = &self.last {
             let r = rect(self.hwnd);
-            if r.right < 1 || r.bottom <= 52 {
+            let bar = if self.windowed.is_some() { 0 } else { 52 };
+            if r.right < 1 || r.bottom <= bar {
                 return;
             }
-            let (w, h) = fit_video(r.right, r.bottom - 52, f.w, f.h);
-            self.area = bounds((r.right - w) / 2, (r.bottom + 52 - h) / 2, w, h);
+            let (w, h) = fit_video(r.right, r.bottom - bar, f.w, f.h);
+            self.area = bounds((r.right - w) / 2, (r.bottom + bar - h) / 2, w, h);
             place(self.video, self.area);
         }
     }
@@ -660,18 +734,20 @@ impl App {
             return;
         }
         let viewport = (r.right as u32, r.bottom as u32);
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|r| r.size != (f.w, f.h) || r.full_range != f.full_range || r.bt709 != f.bt709)
-        {
+        if self.renderer.as_ref().is_some_and(|r| {
+            r.size != (f.w, f.h) || r.full_range != f.full_range || r.bt709 != f.bt709
+        }) {
             self.renderer = None
         }
         if !self.software {
             if self.renderer.is_none() {
                 self.renderer = Renderer::new(self.video, f, viewport).ok();
             }
-            if self.renderer.as_mut().is_some_and(|r| r.show(f, viewport).is_ok()) {
+            if self
+                .renderer
+                .as_mut()
+                .is_some_and(|r| r.show(f, viewport).is_ok())
+            {
                 return;
             }
             self.renderer = None;
@@ -690,6 +766,8 @@ impl App {
             },
             ..Default::default()
         };
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
         StretchDIBits(
             dc,
             0,
@@ -731,10 +809,7 @@ impl App {
             if self.control && self.focused {
                 self.seq += 1;
                 self.last_move = Some(Instant::now());
-                self.input(
-                    true,
-                    json!({"kind":"move","x":x,"y":y,"seq":self.seq}),
-                );
+                self.input(true, json!({"kind":"move","x":x,"y":y,"seq":self.seq}));
             }
         }
     }
@@ -784,7 +859,12 @@ impl App {
                 let schedule = self.pending_move.is_none();
                 self.pending_move = Some((nx, ny));
                 if schedule {
-                    SetTimer(self.hwnd, TIMER_MOVE, MOVE_INTERVAL.as_millis() as u32, None);
+                    SetTimer(
+                        self.hwnd,
+                        TIMER_MOVE,
+                        MOVE_INTERVAL.as_millis() as u32,
+                        None,
+                    );
                 }
             }
             return;
@@ -821,6 +901,9 @@ fn fit_video(width: i32, height: i32, source_w: u32, source_h: u32) -> (i32, i32
 
 #[test]
 fn video_fits_both_axes() {
+    assert_eq!(fit_video(1920, 1080, 1920, 1080), (1920, 1080));
+    assert_eq!(fit_video(2560, 1440, 2560, 1440), (2560, 1440));
+    assert_eq!(fit_video(3440, 1440, 2560, 1440), (2560, 1440));
     assert_eq!(fit_video(800, 600, 1920, 1080), (800, 450));
     assert_eq!(fit_video(1200, 600, 640, 480), (800, 600));
     assert_eq!(fit_video(801, 601, 1080, 1920), (338, 601));
@@ -940,6 +1023,20 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         let Some(a) = slot.as_mut() else { return false };
         match msg {
             WM_PAINT => a.paint(),
+            WM_DPICHANGED if a.windowed.is_none() => {
+                let r = &*(l as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                a.layout();
+                a.present();
+            }
             WM_SIZE => {
                 if w != SIZE_MINIMIZED as usize {
                     a.layout();
@@ -971,6 +1068,17 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             {
                 a.mouse(msg, w, l)
             }
+            WM_KEYDOWN if a.page == Page::View && w == VK_F11 as usize => {
+                if l & (1 << 30) == 0 {
+                    a.toggle_fullscreen();
+                }
+            }
+            WM_KEYDOWN if a.windowed.is_some() && w == VK_ESCAPE as usize => {
+                a.release();
+                if a.windowed.is_some() {
+                    a.toggle_fullscreen();
+                }
+            }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP if a.focused => {
                 if w == 27 {
                     a.release();
@@ -996,7 +1104,8 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
 }
 pub fn run() {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
+        // Keep the video HWND, swap chain and pointer coordinates in physical pixels.
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         let class = wide("SwiftLinkDesktop");
         let big_icon = LoadImageW(
@@ -1037,8 +1146,8 @@ pub fn run() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            896,
-            592,
+            (896 * GetDpiForSystem() / 96) as i32,
+            (592 * GetDpiForSystem() / 96) as i32,
             null_mut(),
             null_mut(),
             instance,

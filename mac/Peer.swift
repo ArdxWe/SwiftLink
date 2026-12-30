@@ -21,9 +21,17 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   let relay: Bool
   let host: Bool
   private let mode: Mode
-  /// Cap TURN relay sessions to 1080p so relays stay responsive without saturating uplink.
+  #if SWIFTLINK_X264
+  // Honor the host's selection. A 1440p viewer should not have to enlarge 1080p text.
+  var activeMode: Mode { mode }
+  private var limitRelay: Bool {
+    relay || (CommandLine.arguments.contains("--smoke") && CommandLine.arguments.contains("--relay-budget"))
+  }
+  private var maxBitrate: Int { limitRelay ? min(activeMode.bitrate, 16_000_000) : activeMode.bitrate }
+  #else
   var activeMode: Mode { relay && mode == .wide ? .full : mode }
   private var maxBitrate: Int { relay ? min(activeMode.bitrate, 8_000_000) : activeMode.bitrate }
+  #endif
   private var previousBytes = 0
   private var sessionBytes = 0
   let pc: RTCPeerConnection
@@ -170,7 +178,11 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }
   private func applyBitrate() {
     guard host else { return }
+    #if SWIFTLINK_X264
+    let start = limitRelay ? min(activeMode.startBitrate, 8_000_000) : activeMode.startBitrate
+    #else
     let start = relay ? min(activeMode.startBitrate, 5_000_000) : activeMode.startBitrate
+    #endif
     _ = pc.setBweMinBitrateBps(
       NSNumber(value: 500_000),
       currentBitrateBps: NSNumber(value: start),

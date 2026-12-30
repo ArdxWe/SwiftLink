@@ -69,3 +69,16 @@ does not test screen capture, TURN or the remote display. During a real sharing
 session hover over the stats to compare video source and encoded frame rates,
 average encode time and WebRTC's reported limiter. Static screens can produce
 fewer frames.
+
+### Text clarity
+
+On Windows, use **F11** to toggle full screen. For a 1:1 view, select the
+Windows display's native resolution on the Mac before generating the code.
+The Apple Silicon x264 build honors 1440p over TURN with a 16 Mbps ceiling.
+Choose 1080p on slower connections. The standard Mac build still limits
+relay sessions to 1080p.
+
+Run the performance build with `--smoke --2k --text-probe --relay-budget --require-60`
+to compare a scrolling and stopped text region against its decoded luma plane.
+The test uses local UDP with the relay bitrate settings. It cannot measure OS
+scaling, screen capture or a live relay.

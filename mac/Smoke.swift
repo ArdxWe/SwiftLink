@@ -6,11 +6,18 @@ import WebRTC
 private final class Counter: NSObject, RTCVideoRenderer {
   let lock = NSLock()
   var count = 0
+  private var latest: RTCVideoFrame?
+  var probe = false
+  func sample() -> [UInt8] {
+    let frame = lock.withLock { latest }
+    return frame.map(TextProbe.luma) ?? []
+  }
   var size = CGSize.zero
   func setSize(_ size: CGSize) {}
   func renderFrame(_ frame: RTCVideoFrame?) {
     guard let frame else { return }
     lock.withLock {
+      if probe { latest = frame }
       count += 1
       size = CGSize(width: Int(frame.width), height: Int(frame.height))
     }
@@ -53,6 +60,7 @@ private final class Counter: NSObject, RTCVideoRenderer {
   try await host.remote(sdp)
   guard try a.pin([offer, sdp]) == b.pin([sdp, offer]) else { throw LinkError("pin") }
   let counter = Counter()
+  counter.probe = CommandLine.arguments.contains("--text-probe")
   guard let track = viewer.video else { throw LinkError("no video receiver") }
   let surface = RTCMTLNSVideoView(frame: CGRect(x: 0, y: 0, width: 960, height: 540))
   track.add(surface)
@@ -72,6 +80,8 @@ private final class Counter: NSObject, RTCVideoRenderer {
   host.onMessage = { data, move in if data == Data("probe".utf8) { received.insert(move) } }
   for move in [true, false] { viewer.send(Data("probe".utf8), move: move) }
   let frames = try syntheticFrames(mode)
+  let references = counter.probe ? try TextProbe.draw(frames) : []
+  var motion = [Double]()
   var start = 0.0
   var baseline = 0
   let t = ProcessInfo.processInfo.systemUptime
@@ -103,6 +113,10 @@ private final class Counter: NSObject, RTCVideoRenderer {
           }
         }
       }
+      if counter.probe, i >= mode.fps * 2 {
+        let sample = counter.sample()
+        motion.append(references.map { TextProbe.psnr(sample, $0) }.max() ?? 0)
+      }
       print(host.summary, viewer.summary, counter.snapshot().0)
     }
   }
@@ -113,6 +127,13 @@ private final class Counter: NSObject, RTCVideoRenderer {
     throw LinkError("no decoded frames or input channel")
   }
   let fps = Double(count - baseline) / (ProcessInfo.processInfo.systemUptime - start)
+  if let last = references.last {
+    try await Task.sleep(for: .seconds(1))
+    let still = TextProbe.psnr(counter.sample(), last)
+    let moving = motion.reduce(0, +) / Double(max(1, motion.count))
+    print("Text PSNR (dB) moving", moving, "stopped", still)
+    guard moving >= 32, still >= 32 else { throw LinkError("Text fidelity regression") }
+  }
   print(host.details)
   if CommandLine.arguments.contains("--require-60"), fps < 58 {
     throw LinkError("Decoded only \(fps) fps, expected at least 58")
