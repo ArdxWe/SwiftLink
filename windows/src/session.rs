@@ -126,12 +126,12 @@ pub async fn run(
        biased;
        _=stop.changed()=>Ok(()),
        r=async{
-           let (mut pin,q)=timeout(Duration::from_secs(180),pair(&p,&mut cloud,code,&ev)).await.context("连接码已过期")??;
+           let (mut pin,q)=timeout(Duration::from_secs(180),pair(&p,&mut cloud,code,&ev)).await.context("Code expired")??;
            ev.send(Event::Connecting)?;
            if cloud.retry {
                if !matches!(timeout(Duration::from_secs(12),p.opened()).await,Ok(Ok(()))) {
                    ev.send(Event::Relay)?;
-                   pin=timeout(Duration::from_secs(65),relay(&mut p,&mut cloud,q,host,public)).await.context("TURN 中继超时")??;
+                   pin=timeout(Duration::from_secs(65),relay(&mut p,&mut cloud,q,host,public)).await.context("TURN relay timed out")??;
                }
            } else { p.opened().await?; }
            ev.send(Event::Verify(pin,host))?;
@@ -166,18 +166,18 @@ async fn connected(
     loop {
         tokio::select! {
          _=timer.tick()=>{
-           ensure!((!host && video_started) || Instant::now()<deadline,"等待授权、首帧或心跳超时");
-           ensure!(!matches!(p.pc.connection_state(),State::Disconnected|State::Failed|State::Closed),"连接已断开");
+           ensure!((!host && video_started) || Instant::now()<deadline,"Session timed out");
+           ensure!(!matches!(p.pc.connection_state(),State::Disconnected|State::Failed|State::Closed),"Connection lost");
            if !host&&started{p.send(false,"alive".into()).await?;}
            count=0;
          }
-         Some(res)=tasks.join_next()=>{res??;bail!("视频已停止")}
+         Some(res)=tasks.join_next()=>{res??;bail!("Video stopped")}
          Some(track)=p.remote.recv(),if !host && started && !video_started=>{
            video_started=true;
            tasks.spawn(video::display(track,frames.clone(),p.pc.clone()));
          }
          Some((moving,data))=p.incoming.recv()=>{
-           count+=1;ensure!(count<700,"输入频率过高");
+           count+=1;ensure!(count<700,"Input rate limit exceeded");
            if host&&started{
                if !moving && data==b"alive"[..]{deadline=Instant::now()+Duration::from_secs(5);}
                else{grant.apply(moving,&data);}
@@ -194,7 +194,7 @@ async fn connected(
                    tasks.spawn(video::capture(p.screen.clone(),ev.clone(),!synthetic));
                }
                #[cfg(windows)]
-               ensure!(!enabled || input::ready(),"无法启用键鼠控制");
+               ensure!(!enabled || input::ready(),"Remote input unavailable");
                grant.keys.reset();grant.control=enabled;
                p.send(false,Bytes::from_static(if enabled{b"control"}else{b"view"})).await?;
                ev.send(Event::Sharing(enabled))?;

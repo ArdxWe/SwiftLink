@@ -16,7 +16,7 @@
     try await Task.sleep(for:.milliseconds(100))
   }
   guard side.phase == .verify else { throw LinkError(side.status) }
-  let route = env["SWIFTLINK_TEST_RELAY"] == "1" ? "TURN 中继" : "UDP 直连"
+  let route = env["SWIFTLINK_TEST_RELAY"] == "1" ? "TURN Relay" : "Direct UDP"
   guard side.stats.contains(route) else { throw LinkError("unexpected route") }
   print("PIN",side.pin); fflush(stdout)
   if code == nil {

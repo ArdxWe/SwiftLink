@@ -5,7 +5,7 @@ import WebRTC
 @MainActor final class Session: ObservableObject {
   enum Phase { case home, preparing, invitation, verify, sharing, watching }
   @Published var phase = Phase.home
-  @Published var status = "就绪 · 优先直连"
+  @Published var status = "Ready"
   @Published private(set) var cloudCode: String?
   private(set) var cloud: CloudCall?
   @Published var gathering: Double?
@@ -53,7 +53,7 @@ import WebRTC
     let disconnect: @Sendable (Notification) -> Void = { [weak self] _ in
       Task { @MainActor in
         guard let self, self.phase != .home else { return }
-        self.end("系统状态变化，连接已结束")
+        self.end("Session ended due to system state change")
       }
     }
     for name in [
@@ -69,7 +69,7 @@ import WebRTC
         forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main,
         using: disconnect))
   }
-  func end(_ reason: String = "已断开") {
+  func end(_ reason: String = "Disconnected") {
     if let call, phase != .sharing && phase != .watching {
       try? directory.send(DeviceSignal(.cancel, call.id), to: call.device)
     }
@@ -125,7 +125,7 @@ import WebRTC
     let local = BindingOffer(id: directory.book.local, name: Host.current().localizedName ?? "Mac")
     mine = local
     bindSent = true
-    bindingNote = "等待另一台 Mac 同意绑定"
+    bindingNote = "Waiting for peer to accept…"
     peer.send(local.message)
     finishBinding()
   }
@@ -135,7 +135,7 @@ import WebRTC
       let device = try mine.device(theirs)
       try directory.save(device)
       saved = true
-      bindingNote = "本机已保存，等待对方确认"
+      bindingNote = "Saved locally, waiting for peer…"
       peer.send(Data("bound1".utf8))
     } catch { bindingNote = error.localizedDescription }
   }
@@ -148,10 +148,10 @@ import WebRTC
       linkedName = device.name
       waiting = true
       phase = .preparing
-      status = "正在联系「" + device.name + "」"
+      status = "Connecting to \(device.name)…"
       job = Task { [weak self] in
         do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
-        if self?.call?.id == id && self?.waiting == true { self?.end("设备没有响应，请检查两端网络和绑定状态") }
+        if self?.call?.id == id && self?.waiting == true { self?.end("Device did not respond") }
       }
     } catch { end(error.localizedDescription) }
   }
@@ -179,10 +179,10 @@ import WebRTC
       run { [self] p, pair in try await setAnswer(signal.body, p, pair) }
     case .busy where waiting:
       self.call = nil
-      end("对方正在使用 SwiftLink，请稍后重试")
+      end("Remote device is busy")
     case .cancel where phase != .sharing && phase != .watching:
       self.call = nil
-      end("对方取消了连接")
+      end("Connection cancelled by peer")
     default: break
     }
   }
@@ -196,7 +196,7 @@ import WebRTC
       return
     }
     phase = .preparing
-    status = "正在连接配对服务"
+    status = "Connecting to signaling…"
     let code = text
     job = Task { [weak self] in
       do {
@@ -221,11 +221,11 @@ import WebRTC
       pairing = pair
       p.onMessage = { [weak self] data, move in self?.receive(data, move: move) }
       phase = .preparing
-      status = p.relay ? "正在建立 TURN 中继" : "正在收集 UDP 地址"
+      status = p.relay ? "Connecting via TURN relay…" : "Gathering network addresses…"
       text = ""
       deadline = Date().addingTimeInterval(p.relay ? 55 : (call == nil ? 180 : 25))
       activity = ProcessInfo.processInfo.beginActivity(
-        options: [.userInitiated, .latencyCritical], reason: "SwiftLink 直连")
+        options: [.userInitiated, .latencyCritical], reason: "SwiftLink session")
       monitor = Task { [weak self] in
         do {
           while !Task.isCancelled {
@@ -251,7 +251,7 @@ import WebRTC
           return
         }
         if !host {
-          guard let body = pair.offerBody else { throw LinkError("无效邀请") }
+          guard let body = pair.offerBody else { throw LinkError("Invalid invitation") }
           try Task.checkCancellation()
           try await p.remote(pair.open(body, type: "offer"))
         }
@@ -268,7 +268,7 @@ import WebRTC
             guard self.peer === p, phase == .preparing else { return }
             cloudCode = code
             phase = .invitation
-            status = "等待连接 · 优先直连"
+            status = "Waiting for peer…"
             let response = try await cloud.answer()
             try Task.checkCancellation()
             try await setAnswer(response, p, pair)
@@ -277,7 +277,7 @@ import WebRTC
             guard peer === p, phase == .preparing else { return }
             testingDirect = cloud.canRetry
             deadline = Date().addingTimeInterval(testingDirect ? 12 : 35)
-            status = "正在建立加密连接"
+            status = "Establishing connection…"
           }
           return
         }
@@ -287,7 +287,7 @@ import WebRTC
             host ? .offer : .answer, call.id, body: host ? pair.invitation(encrypted) : encrypted)
           awaitingAnswer = host
           try directory.send(response, to: call.device)
-          status = "正在与「" + call.device.name + "」建立直连"
+          status = "Connecting to \(call.device.name)…"
         }
       }
     } catch { end(error.localizedDescription) }
@@ -295,7 +295,7 @@ import WebRTC
   private func setAnswer(_ reply: String, _ p: Peer, _ pair: Pairing) async throws {
     let sdp = try pair.open(reply, type: "answer")
     phase = .preparing
-    status = "正在测试 UDP 连接"
+    status = "Testing direct UDP…"
     text = ""
     try await p.remote(sdp)
     guard peer === p, pin.isEmpty else { return }
@@ -312,7 +312,7 @@ import WebRTC
     activity = nil
     cloudCode = nil
     phase = .preparing
-    status = "直连未成功，正在申请 TURN 中继"
+    status = "Direct failed, requesting TURN relay…"
     run { [self] _, _ in
       let credential = try await cloud.relayCredentials()
       try Task.checkCancellation()
@@ -325,7 +325,7 @@ import WebRTC
   private func tick(_ p: Peer) async throws {
     guard peer === p else { return }
     if testingDirect && deadline < Date() { retryRelay(p); return }
-    if deadline < Date() { throw LinkError("连接或确认超时，请检查网络后重新邀请") }
+    if deadline < Date() { throw LinkError("Connection timed out") }
     let connected: Bool
     do { connected = try await p.verify() }
     catch {
@@ -335,7 +335,7 @@ import WebRTC
     try Task.checkCancellation()
     guard peer === p else { return }
     guard connected else {
-      if !pin.isEmpty { throw LinkError("连接已断开") }
+      if !pin.isEmpty { throw LinkError("Connection lost") }
       return
     }
     if host { refreshAccess() }
@@ -349,7 +349,7 @@ import WebRTC
       cloud = nil
       pin = try pairing.pin([local.sdp, remote.sdp])
       phase = .verify
-      status = p.relay ? "TURN 中继 · 等待共享端授权" : "已连接 · 等待共享端授权"
+      status = p.relay ? "TURN Relay · Awaiting approval" : "Connected · Awaiting approval"
       text = ""
       if !host { p.send(Data("switch-v1".utf8)) }
       if host && call != nil && NSApp.activationPolicy() == .regular {
@@ -361,7 +361,7 @@ import WebRTC
     if phase == .watching { p.send(Data("alive".utf8)) }
     if phase == .sharing {
       if Date().timeIntervalSince(lastBeat) > 4 || display != CGMainDisplayID() {
-        throw LinkError("连接或主屏变化，已停止共享")
+        throw LinkError("Connection or display changed")
       }
       if control && !canControl { setControl(false) }
     }
@@ -381,15 +381,15 @@ import WebRTC
     refreshAccess()
     if requested && !canControl { return }
     guard desktop.requestCapture() else {
-      end("请在系统设置中允许 SwiftLink 录制屏幕，然后重新启动应用")
+      end("Allow Screen Recording in System Settings and relaunch")
       return
     }
     guard peer === p, phase == .verify else { return }
     phase = .preparing
-    status = "正在启动主屏共享"
+    status = "Starting screen share…"
     display = CGMainDisplayID()
     screen.onStop = { [weak self, weak p] in
-      DispatchQueue.main.async { if let p, self?.peer === p { self?.end("屏幕采集已停止") } }
+      DispatchQueue.main.async { if let p, self?.peer === p { self?.end("Screen capture stopped") } }
     }
     run { [self] p, _ in
       try await desktop.start(screen, mode: mode)
@@ -404,7 +404,7 @@ import WebRTC
   func setControl(_ enabled: Bool) {
     guard host, phase == .sharing, enabled != control else { return }
     if enabled && !canSwitch {
-      status = "请让控制端升级到 0.2.3 或更高版本，或重新连接并在共享时允许控制"
+      status = "Peer client does not support live control switching"
       return
     }
     publishMode(enabled)
@@ -417,8 +417,8 @@ import WebRTC
     refreshAccess()
     if enabled && canControl { grant = desktop.grant() }
     control = grant != 0
-    status = control ? "正在共享 · 对方可控制" : "正在共享 · 仅观看"
-    if enabled && !control { status = "仅观看 · 键鼠授权未生效，请检查辅助功能权限" }
+    status = control ? "Sharing · Control enabled" : "Sharing · View only"
+    if enabled && !control { status = "View only · Check Accessibility permission" }
     peer?.send(Data((control ? "control" : "view").utf8))
   }
   private func watch(_ value: String) {
@@ -426,13 +426,13 @@ import WebRTC
     deadline = .distantFuture
     control = value == "control"
     phase = .watching
-    status = control ? "点击画面控制 · Esc 释放" : "仅观看"
+    status = control ? "Click to control · Esc to release" : "View only"
   }
   private func receive(_ data: Data, move: Bool) {
     guard let p = peer else { return }
     limit += 1
     if limit > 600 {
-      end("输入频率过高")
+      end("Input rate limit exceeded")
       return
     }
     let command = String(decoding: data, as: UTF8.self)
@@ -446,7 +446,7 @@ import WebRTC
       }
       if command == "bound1", saved {
         linkedName = theirs?.name
-        bindingNote = "已绑定"
+        bindingNote = "Paired"
         return
       }
     }
@@ -490,7 +490,7 @@ import WebRTC
   }
   private func inject(_ data: Data) {
     let accepted = desktop.send(grant, data)
-    if !accepted { end("输入事件或授权无效") }
+    if !accepted { end("Input authorization invalid") }
   }
   func input(_ object: [String: Any]) {
     guard phase == .watching, control,

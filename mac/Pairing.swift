@@ -17,7 +17,7 @@ extension Data {
     let str = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
     guard str.count <= 46000,
       let data = Data(base64Encoded: str + String(repeating: "=", count: (4 - str.count % 4) % 4))
-    else { throw LinkError("配对内容有误") }
+    else { throw LinkError("Invalid pairing payload") }
     self = data
   }
 }
@@ -38,11 +38,11 @@ final class Pairing {
       guard parts.count == 3, parts[0] == "SL1", parts[1].count == 43,
         !parts[2].isEmpty, parts[2] != "auto"
       else {
-        throw LinkError("无效邀请")
+        throw LinkError("Invalid invitation")
       }
       secret = parts[1]
       let data = try Data(url64: secret)
-      guard data.count == 32 else { throw LinkError("邀请密钥无效") }
+      guard data.count == 32 else { throw LinkError("Invalid invitation key") }
       key = SymmetricKey(data: data)
       offerBody = parts[2]
     } else {
@@ -65,7 +65,7 @@ final class Pairing {
         return fields.count >= 8 && fields[2] == "udp" && fields[6] == "typ"
           && (relay ? fields[7] == "relay" : ["host", "srflx", "prflx"].contains(fields[7]))
       })
-    else { throw LinkError("无法验证 UDP 连接信息") }
+    else { throw LinkError("Invalid UDP candidates") }
   }
   func seal(_ sdp: String, type: String) throws -> String {
     try validate(sdp, type: type)
@@ -73,7 +73,7 @@ final class Pairing {
     let deadline = relay ? max(expiry, now + 90000) : expiry
     let data = try JSONEncoder().encode(Envelope(deadline: deadline, sdp: sdp))
     let encrypted = try AES.GCM.seal(data, using: key, authenticating: Data((relay ? "relay-" + type : type).utf8))
-    guard let combined = encrypted.combined else { throw LinkError("配对失败") }
+    guard let combined = encrypted.combined else { throw LinkError("Pairing encryption failed") }
     return combined.url64
   }
   func invitation(_ encrypted: String) -> String {
@@ -85,7 +85,7 @@ final class Pairing {
     let value = try JSONDecoder().decode(Envelope.self, from: data)
     let now = Int64(Date().timeIntervalSince1970 * 1000)
     guard value.deadline > now, value.deadline <= now + 210000 else {
-      throw LinkError("邀请已过期，请重新生成")
+      throw LinkError("Invitation expired, generate a new code")
     }
     expiry = min(expiry, value.deadline)
     try validate(value.sdp, type: type)
@@ -95,7 +95,7 @@ final class Pairing {
     let prefix = "a=fingerprint:sha-256 "
     let prints = try sdps.map { s -> String in
       guard let line = s.components(separatedBy: .newlines).first(where: { $0.hasPrefix(prefix) })
-      else { throw LinkError("无法确认对端身份") }
+      else { throw LinkError("Missing peer fingerprint") }
       return String(line.dropFirst(prefix.count))
     }.sorted()
     let digest = SHA256.hash(data: Data(([secret] + prints).joined(separator: "|").utf8))

@@ -55,11 +55,11 @@ struct TurnCredential: Decodable {
     try Task.checkCancellation()
     switch (response as? HTTPURLResponse)?.statusCode {
     case 200:
-      guard bytes.count < 50000 else { throw LinkError("配对响应过大") }
+      guard bytes.count < 50000 else { throw LinkError("Signaling response too large") }
       return try JSONDecoder().decode(Reply.self, from: bytes)
-    case 403, 404, 410: throw LinkError("连接码无效、已使用或已过期")
-    case 429: throw LinkError("请求频繁，请稍后再试")
-    default: throw LinkError("配对服务暂时不可用")
+    case 403, 404, 410: throw LinkError("Invalid, used, or expired code")
+    case 429: throw LinkError("Too many requests, try again shortly")
+    default: throw LinkError("Signaling service unavailable")
     }
   }
   private func wrappingKey(_ peer: String, host: Bool) throws -> SymmetricKey {
@@ -86,7 +86,7 @@ struct TurnCredential: Decodable {
       fields["proof"] = try signer.signature(for: Data(message.utf8)).url64
     }
     let reply = try await request(op, fields)
-    guard let value = reply.token, UUID(uuidString: value) != nil else { throw LinkError("配对凭据无效") }
+    guard let value = reply.token, UUID(uuidString: value) != nil else { throw LinkError("Invalid session token") }
     canRetry = reply.retry == true
     token = value
     return reply
@@ -100,27 +100,27 @@ struct TurnCredential: Decodable {
     }
   }
   func join(code: String) async throws -> String {
-    guard let peer = try await begin("join", code: code).key else { throw LinkError("无效连接码") }
+    guard let peer = try await begin("join", code: code).key else { throw LinkError("Invalid pairing code") }
     let key = try wrappingKey(peer, host: false)
     let body = try await poll(\.body)
     let data = try AES.GCM.open(AES.GCM.SealedBox(combined: Data(url64: body)), using: key)
     guard let text = String(data: data, encoding: .utf8), text.hasPrefix("SL1."),
       !text.hasSuffix(".auto")
-    else { throw LinkError("无效邀请") }
+    else { throw LinkError("Invalid invitation") }
     return text
   }
   func publish(_ invitation: String) async throws -> String {
     self.invitation = invitation
     guard let code = try await begin("create").code, code.utf8.count == 6,
       code.utf8.allSatisfy({ (48...57).contains($0) })
-    else { throw LinkError("创建连接码失败") }
+    else { throw LinkError("Failed to create pairing code") }
     return code
   }
   func answer() async throws -> String {
     let peer = try await poll(\.key)
     let key = try wrappingKey(peer, host: true)
     guard let invitation, let bytes = try AES.GCM.seal(Data(invitation.utf8), using: key).combined
-    else { throw LinkError("邀请加密失败") }
+    else { throw LinkError("Failed to encrypt invitation") }
     self.invitation = nil
     _ = try await request("offer", ["body": bytes.url64])
     let answer = try await poll(\.body)
@@ -132,10 +132,10 @@ struct TurnCredential: Decodable {
     for _ in 0..<36 {
       let reply = try await request("turn")
       if let turn = reply.turn, !turn.username.isEmpty, !turn.credential.isEmpty { return turn }
-      if reply.waiting != true { throw LinkError("直连失败，中继不可用或已达用量限制") }
+      if reply.waiting != true { throw LinkError("Direct failed; relay unavailable") }
       try await Task.sleep(for: .milliseconds(650))
     }
-    throw LinkError("等待对方切换中继超时")
+    throw LinkError("Timed out waiting for peer to switch to relay")
   }
   func relayBody() async throws -> String { try await poll(\.body) }
   func close() {

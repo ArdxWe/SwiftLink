@@ -8,48 +8,67 @@ struct DeviceList: View {
     VStack(alignment: .leading, spacing: 10) {
       if let error = devices.error {
         HStack {
-          Text(error).foregroundStyle(.orange)
-          Button("重试") { devices.reload() }
+          Text(error).font(.callout).foregroundStyle(.orange)
+          Spacer()
+          Button("Retry") { devices.reload() }
         }
       }
       if !devices.book.devices.isEmpty {
-        HStack {
-          Text("我的设备").font(.title2.bold())
-          Spacer()
-          Text("同一局域网 · 两端需打开 SwiftLink").font(.callout).foregroundStyle(.secondary)
-        }
+        Text("My Devices")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 4)
         VStack(spacing: 0) {
           ForEach(devices.book.devices) { device in
             let nearby = devices.online.contains(device.id)
             HStack(spacing: 12) {
-              Image(systemName: "desktopcomputer").font(.title2).foregroundStyle(.blue)
-              Text(device.name).bold().lineLimit(1)
-              Text(String(device.id.uuidString.prefix(6))).font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+              ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                  .fill(Color.accentColor.opacity(0.1))
+                Image(systemName: "laptopcomputer")
+                  .font(.system(size: 14, weight: .medium))
+                  .foregroundStyle(Color.accentColor)
+              }
+              .frame(width: 30, height: 30)
+              Text(device.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
+              Text(String(device.id.uuidString.prefix(6)))
+                .font(.caption.monospaced())
+                .foregroundStyle(.tertiary)
               Spacer()
-              Circle().fill(nearby ? Color.green : Color.secondary).frame(width: 7, height: 7)
-              Text(nearby ? "在线" : "未发现").font(.callout)
-              Button("连接") { connect(device) }.buttonStyle(.borderedProminent).disabled(!nearby)
+              Circle().fill(nearby ? Color.green : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
+              Text(nearby ? "Online" : "Offline")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              Button("Connect") { connect(device) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!nearby)
               Menu {
-                Button("解除绑定", role: .destructive) { removing = device }
+                Button("Unpair", role: .destructive) { removing = device }
               } label: {
-                Image(systemName: "ellipsis.circle")
-              }.menuStyle(.borderlessButton).fixedSize()
-            }.padding(.horizontal, 16).padding(.vertical, 12)
-            if device.id != devices.book.devices.last?.id { Divider() }
+                Image(systemName: "ellipsis")
+                  .foregroundStyle(.secondary)
+              }
+              .menuStyle(.borderlessButton)
+              .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            if device.id != devices.book.devices.last?.id { Divider().padding(.leading, 56) }
           }
-        }.background(.background, in: RoundedRectangle(cornerRadius: 14))
-        Text("未发现设备时，请检查两端的本地网络权限和网络连接。").font(.caption).foregroundStyle(.secondary)
+        }
+        .modifier(LinkSurface(radius: 14))
       }
-    }.alert(
-      "解除与「\(removing?.name ?? "")」的绑定？",
+    }
+    .alert(
+      "Unpair \(removing?.name ?? "")?",
       isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
       presenting: removing
     ) { device in
-      Button("解除绑定", role: .destructive) { devices.remove(device.id) }
-      Button("取消", role: .cancel) {}
+      Button("Unpair", role: .destructive) { devices.remove(device.id) }
+      Button("Cancel", role: .cancel) {}
     } message: { _ in
-      Text("本机会删除配对凭据并拒绝此设备重连。再次绑定需要重新配对。")
+      Text("Removes saved LAN credentials for this Mac.")
     }
   }
 }
@@ -58,14 +77,18 @@ struct BindAction: View {
   @ObservedObject var s: Session
   var body: some View {
     if let name = s.linkedName {
-      Label(name, systemImage: "checkmark.shield.fill").foregroundStyle(.green).lineLimit(1).help(
-        "已绑定 · " + name)
+      Label(name, systemImage: "checkmark.shield.fill")
+        .font(.callout)
+        .foregroundStyle(.green)
+        .lineLimit(1)
     } else if s.bindSent {
-      Text(s.bindingNote).font(.callout).lineLimit(2).help(s.bindingNote)
+      Text(s.bindingNote).font(.caption).foregroundStyle(.secondary).lineLimit(1)
     } else {
-      Button(s.bindFrom == nil ? "绑定设备" : "同意绑定") {
+      Button(s.bindFrom == nil ? "Pair Device" : "Accept Pair") {
         s.bind()
-      }.buttonStyle(.borderedProminent).help("保存此 Mac，下次通过局域网直接连接。共享端仍需现场确认。")
+      }
+      .buttonStyle(.bordered)
+      .help("Save this Mac for direct LAN reconnect")
     }
   }
 }

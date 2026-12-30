@@ -10,7 +10,7 @@ pub struct RelayEndpoint {
 
 impl RelayEndpoint {
     pub fn url(&self) -> Result<String> {
-        ensure!(self.port != 0, "配对服务返回的中继端口无效");
+        ensure!(self.port != 0, "Invalid relay port");
         Ok(format!("turn:{}:{}?transport=udp", self.host, self.port))
     }
 }

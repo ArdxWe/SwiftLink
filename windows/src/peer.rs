@@ -78,7 +78,7 @@ impl Peer {
             let urls = if let Some(endpoint) = &turn.endpoint {
                 vec![endpoint.url()?]
             } else {
-                ensure!(turn.provider.is_none(), "配对服务未返回中继地址");
+                ensure!(turn.provider.is_none(), "Relay address missing");
                 vec![
                     "turn:turn.cloudflare.com:3478?transport=udp".to_owned(),
                     "turn:turn.cloudflare.com:443?transport=udp".to_owned(),
@@ -183,9 +183,9 @@ impl Peer {
             .pc
             .local_description()
             .await
-            .ok_or_else(|| anyhow!("无法获取连接地址"))?
+            .ok_or_else(|| anyhow!("Failed to gather network addresses"))?
             .sdp;
-        ensure!(!self.relay || sdp.contains(" typ relay"), "未获得 TURN 中继地址");
+        ensure!(!self.relay || sdp.contains(" typ relay"), "Failed to allocate TURN relay");
         Ok(sdp)
     }
     pub async fn set_remote(&self, host: bool, s: String) -> Result<()> {
@@ -209,15 +209,15 @@ impl Peer {
                     self.pc.connection_state(),
                     RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                 ),
-                "连接已断开"
+                "Connection closed"
             );
             tokio::time::sleep(Duration::from_millis(100)).await
         }
-        Err(anyhow!("连接超时，请尝试其他网络"))
+        Err(anyhow!("Connection timed out"))
     }
     pub async fn send(&self, moving: bool, data: Bytes) -> Result<()> {
         let ch = if moving { &self.motion } else { &self.ctrl };
-        ensure!(ch.ready_state() == RTCDataChannelState::Open, "连接已断开");
+        ensure!(ch.ready_state() == RTCDataChannelState::Open, "Connection closed");
         if !moving || ch.buffered_amount().await < 4096 {
             ch.send(&data).await?;
         }

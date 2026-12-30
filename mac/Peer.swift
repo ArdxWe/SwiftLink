@@ -54,7 +54,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
                 "turn:turn.cloudflare.com:443?transport=udp",
                 "turns:turn.cloudflare.com:443?transport=tcp"]
       } else {
-        throw LinkError("配对服务未返回中继地址")
+        throw LinkError("Relay address missing")
       }
       #endif
       config.iceServers = [RTCIceServer(urlStrings: urls, username: turn.username,
@@ -62,13 +62,13 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     } else if !stun.isEmpty {
       guard
         stun.range(of: "^stun:[A-Za-z0-9.-]+(:[0-9]{1,5})?$", options: .regularExpression) != nil
-      else { throw LinkError("只接受 STUN 地址") }
+      else { throw LinkError("Invalid STUN address") }
       config.iceServers = [RTCIceServer(urlStrings: [stun])]
     }
     guard
       let connection = Self.factory.peerConnection(
         with: config, constraints: constraints, delegate: nil)
-    else { throw LinkError("无法初始化网络") }
+    else { throw LinkError("Failed to initialize WebRTC") }
     pc = connection
     func make(_ name: String, _ id: Int32) throws -> RTCDataChannel {
       let c = RTCDataChannelConfiguration()
@@ -79,7 +79,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
         c.maxRetransmits = 0
       }
       guard let dc = connection.dataChannel(forLabel: name, configuration: c) else {
-        throw LinkError("无法建立输入通道")
+        throw LinkError("Failed to create data channel")
       }
       return dc
     }
@@ -95,7 +95,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       encoding.maxBitrateBps = NSNumber(value: mode.bitrate)
       encoding.maxFramerate = NSNumber(value: mode.fps)
       options.sendEncodings = [encoding]
-      guard pc.addTransceiver(with: track, init: options) != nil else { throw LinkError("视频初始化失败") }
+      guard pc.addTransceiver(with: track, init: options) != nil else { throw LinkError("Failed to initialize video") }
     } else {
       screen = nil
     }
@@ -129,7 +129,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       try await Task.sleep(nanoseconds: 100_000_000)
     }
     try Task.checkCancellation()
-    guard let sdp = pc.localDescription?.sdp else { throw LinkError("无法获取网络地址") }
+    guard let sdp = pc.localDescription?.sdp else { throw LinkError("Failed to gather network addresses") }
     #if SWIFTLINK_RELAY_TEST
     // Simulate unreachable direct candidates only in the loopback interop binary.
     if !relay {
@@ -137,7 +137,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
         with: "a=candidate:1 1 udp 1 127.0.0.1 9 typ host", options: .regularExpression)
     }
     #endif
-    if relay && !sdp.contains(" typ relay") { throw LinkError("未获得 TURN 中继地址") }
+    if relay && !sdp.contains(" typ relay") { throw LinkError("Failed to allocate TURN relay") }
     return sdp
   }
   func remote(_ sdp: String) async throws {
@@ -167,7 +167,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     if [.failed, .disconnected, .closed].contains(pc.connectionState)
       || channel.readyState == .closed
     {
-      throw LinkError("连接已断开")
+      throw LinkError("Connection closed")
     }
     guard channel.readyState == .open else { return false }
     let report = await pc.statistics()
@@ -185,7 +185,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
           let kind = c.values["candidateType"] as? String,
           (relay ? kind == "relay" : ["host", "srflx", "prflx"].contains(kind)),
           c.values["protocol"] as? String == "udp"
-        else { throw LinkError("无法确认媒体传输路径，已断开") }
+        else { throw LinkError("Unverified media transport, disconnected") }
       }
       for key in ["bytesSent", "bytesReceived"] {
         if let count = t.values[key] as? NSNumber {
@@ -197,7 +197,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     let increment = total >= previousBytes ? total - previousBytes : total
     sessionBytes += increment
     previousBytes = total
-    summary = (relay ? "TURN 中继" : "UDP 直连") + String(format: " · 总计 %.1f MB · %.0f ms RTT", Double(sessionBytes) / 1e6, rtt)
+    summary = (relay ? "TURN Relay" : "Direct UDP") + String(format: " · %.1f MB · %.0f ms", Double(sessionBytes) / 1e6, rtt)
     if let stats = all.values.first(where: {
       $0.type == (host ? "outbound-rtp" : "inbound-rtp") && $0.values["frameWidth"] != nil
     }) {

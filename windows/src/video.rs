@@ -169,7 +169,7 @@ pub async fn capture(
         }
         let mut child = encoder(name, desktop)?
             .spawn()
-            .context("请将 ffmpeg.exe 放在 SwiftLink.exe 旁边")?;
+            .context("Place ffmpeg.exe next to SwiftLink.exe")?;
         let mut out = child.stdout.take().unwrap();
         let mut units = Units::default();
         let mut scratch = vec![0; 65536];
@@ -188,7 +188,7 @@ pub async fn capture(
                 break;
             }
             units.buf.extend_from_slice(&scratch[..n]);
-            ensure!(units.buf.len() < 8_000_000, "编码帧超限");
+            ensure!(units.buf.len() < 8_000_000, "Encoded frame too large");
             while let Some(data) = units.pop() {
                 if !running {
                     let label = match name {
@@ -211,9 +211,9 @@ pub async fn capture(
             }
         }
         let _ = child.kill().await;
-        ensure!(!running, "屏幕采集已停止");
+        ensure!(!running, "Screen capture stopped");
     }
-    bail!("无法开始屏幕采集，请检查显卡驱动和桌面状态")
+    bail!("Screen capture failed; check GPU driver and display state")
 }
 async fn read_frame(
     mut pixels: Vec<u8>,
@@ -231,7 +231,7 @@ async fn read_frame(
             && head[28] == 32
             && (54..=256).contains(&off)
             && field(2) == off + w * h * 4,
-        "不支持的视频格式"
+        "Unsupported video format"
     );
     let mut skip = [0; 256];
     reader.read_exact(&mut skip[..(off - 54) as usize]).await?;
@@ -296,7 +296,7 @@ pub async fn display(
             let frame =
                 tokio::time::timeout(Duration::from_secs(12), read_frame(pixels, &mut output))
                     .await
-                    .context("等待画面超时")??;
+                    .context("Timed out waiting for video frame")??;
             let frame = Arc::new(frame);
             pool[index] = Some(frame.clone());
             index = (index + 1) % pool.len();

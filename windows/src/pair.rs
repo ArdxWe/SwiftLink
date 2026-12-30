@@ -13,12 +13,12 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut out = [0; N];
     SystemRandom::new()
         .fill(&mut out)
-        .map_err(|_| anyhow!("系统随机源不可用"))?;
+        .map_err(|_| anyhow!("System RNG unavailable"))?;
     Ok(out)
 }
 fn key(k: &[u8]) -> Result<LessSafeKey> {
     Ok(LessSafeKey::new(
-        UnboundKey::new(&AES_256_GCM, k).map_err(|_| anyhow!("密钥格式不正确"))?,
+        UnboundKey::new(&AES_256_GCM, k).map_err(|_| anyhow!("Invalid key format"))?,
     ))
 }
 fn seal(k: &[u8], aad: &str, plain: &str) -> Result<String> {
@@ -30,11 +30,11 @@ fn seal(k: &[u8], aad: &str, plain: &str) -> Result<String> {
             Aad::from(aad.as_bytes()),
             &mut v,
         )
-        .map_err(|_| anyhow!("加密失败"))?;
+        .map_err(|_| anyhow!("Encryption failed"))?;
     Ok(B.encode([iv.as_slice(), &v].concat()))
 }
 fn open(k: &[u8], aad: &str, text: &str) -> Result<String> {
-    ensure!((38..=46000).contains(&text.len()), "无效的配对消息");
+    ensure!((38..=46000).contains(&text.len()), "Invalid pairing payload");
     let mut v = B.decode(text)?;
     let (iv, msg) = v.split_at_mut(12);
     let data = key(k)?
@@ -43,7 +43,7 @@ fn open(k: &[u8], aad: &str, text: &str) -> Result<String> {
             Aad::from(aad.as_bytes()),
             msg,
         )
-        .map_err(|_| anyhow!("配对消息验证失败"))?;
+        .map_err(|_| anyhow!("Pairing verification failed"))?;
     Ok(String::from_utf8(data.to_vec())?)
 }
 fn now() -> u64 {
@@ -79,18 +79,18 @@ impl Pair {
     }
     pub fn accept(inv: &str) -> Result<(Self, String)> {
         let mut parts = inv.split('.');
-        ensure!(parts.next() == Some("SL1"), "邀请版本不匹配");
+        ensure!(parts.next() == Some("SL1"), "Invitation version mismatch");
         let secret = B
             .decode(parts.next().unwrap_or(""))?
             .try_into()
-            .map_err(|_| anyhow!("无效邀请"))?;
+            .map_err(|_| anyhow!("Invalid invitation"))?;
         let mut p = Self {
             secret,
             relay: false,
             deadline: now() + 180000,
         };
         let sdp = p.unpack(parts.next().unwrap_or(""), "offer")?;
-        ensure!(parts.next().is_none(), "无效邀请");
+        ensure!(parts.next().is_none(), "Invalid invitation");
         Ok((p, sdp))
     }
     pub fn pack(&self, sdp: &str, kind: &str) -> Result<String> {
@@ -120,7 +120,7 @@ impl Pair {
         let e: Envelope = serde_json::from_str(&open(&self.secret, &self.tag(kind), msg)?)?;
         ensure!(
             e.deadline > now() && e.deadline <= now() + 210000,
-            "连接码过期或两台电脑时间不同步"
+            "Code expired or clocks out of sync"
         );
         self.deadline = self.deadline.min(e.deadline);
         validate(&e.sdp, kind, self.relay)?;
@@ -143,8 +143,8 @@ fn fingerprint(s: &str) -> Result<&str> {
     let mut lines = s
         .lines()
         .filter_map(|l| l.strip_prefix("a=fingerprint:sha-256 "));
-    let fp = lines.next().ok_or_else(|| anyhow!("对端缺少身份指纹"))?;
-    ensure!(lines.all(|x| x == fp), "指纹不匹配");
+    let fp = lines.next().ok_or_else(|| anyhow!("Missing peer fingerprint"))?;
+    ensure!(lines.all(|x| x == fp), "Fingerprint mismatch");
     Ok(fp)
 }
 fn validate(s: &str, kind: &str, relay: bool) -> Result<()> {
@@ -160,7 +160,7 @@ fn validate(s: &str, kind: &str, relay: bool) -> Result<()> {
             && s.contains("m=video ")
             && s.contains("m=application ")
             && s.lines().any(|l| l == dir),
-        "视频或控制通道不兼容"
+        "Incompatible media or control channel"
     );
     let mut seen = false;
     for l in s.lines().filter(|l| l.starts_with("a=candidate:")) {
@@ -174,11 +174,11 @@ fn validate(s: &str, kind: &str, relay: bool) -> Result<()> {
                 } else {
                     matches!(f[7], "host" | "srflx" | "prflx")
                 }),
-            "连接地址与当前传输模式不匹配"
+            "Candidate does not match transport mode"
         );
         seen = true
     }
-    ensure!(seen, "没有找到可用地址");
+    ensure!(seen, "No usable network candidates");
     Ok(())
 }
 use ring::{
@@ -204,10 +204,10 @@ pub struct Cloud {
 impl Cloud {
     pub fn new() -> Result<Self> {
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
-            .map_err(|_| anyhow!("无法生成临时凭据"))?;
+            .map_err(|_| anyhow!("Failed to generate key"))?;
         let public = ephemeral
             .compute_public_key()
-            .map_err(|_| anyhow!("无法生成公钥"))?
+            .map_err(|_| anyhow!("Failed to compute public key"))?
             .as_ref()
             .to_vec();
         Ok(Self {
@@ -227,7 +227,7 @@ impl Cloud {
         let private = self
             .ephemeral
             .take()
-            .ok_or_else(|| anyhow!("临时密钥已使用"))?;
+            .ok_or_else(|| anyhow!("Ephemeral key already used"))?;
         let peer = UnparsedPublicKey::new(&X25519, &remote);
         let info = if host {
             [self.public.as_slice(), remote.as_slice()]
@@ -242,7 +242,7 @@ impl Cloud {
                 .fill(&mut key)
         })
         .and_then(|r| r)
-        .map_err(|_| anyhow!("无效的对端密钥"))?;
+        .map_err(|_| anyhow!("Invalid peer key"))?;
         Ok(key)
     }
     async fn call(&self, op: &str, mut obj: Value) -> Result<Value> {
@@ -254,16 +254,16 @@ impl Cloud {
         let mut r = request
             .send()
             .await
-            .map_err(|_| anyhow!("配对服务无法访问，请检查网络"))?;
+            .map_err(|_| anyhow!("Signaling service unreachable"))?;
         match r.status().as_u16() {
             200 => (),
-            403 | 404 | 410 => bail!("连接码无效、已使用或已过期"),
-            429 => bail!("请求频繁，请稍后再试"),
-            _ => bail!("配对服务不可用"),
+            403 | 404 | 410 => bail!("Invalid, used, or expired code"),
+            429 => bail!("Too many requests, try again shortly"),
+            _ => bail!("Signaling service unavailable"),
         }
         let mut buf = vec![];
         while let Some(c) = r.chunk().await? {
-            ensure!(buf.len() + c.len() < 50000, "无效响应");
+            ensure!(buf.len() + c.len() < 50000, "Invalid response");
             buf.extend_from_slice(&c)
         }
         Ok(serde_json::from_slice(&buf)?)
@@ -278,7 +278,7 @@ impl Cloud {
         let token = field(&res, "token")?;
         ensure!(
             token.len() == 36 && token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'),
-            "临时凭据无效"
+            "Invalid session token"
         );
         self.retry = res["retry"] == true;
         self.token = Some(token);
@@ -288,7 +288,7 @@ impl Cloud {
         let code = field(&self.begin("create", None).await?, "code")?;
         ensure!(
             code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
-            "连接码不正确"
+            "Invalid pairing code"
         );
         Ok(code)
     }
@@ -323,16 +323,16 @@ impl Cloud {
             let r = self.call("turn", json!({})).await?;
             if r["waiting"] != true {
                 let turn: Turn = serde_json::from_value(r["turn"].clone())
-                    .map_err(|_| anyhow!("直连失败，中继不可用或已达用量限制"))?;
+                    .map_err(|_| anyhow!("Direct failed; relay unavailable"))?;
                 ensure!(
                     !turn.username.is_empty() && !turn.credential.is_empty(),
-                    "直连失败，中继不可用或已达用量限制"
+                    "Direct failed; relay unavailable"
                 );
                 return Ok(turn);
             }
             tokio::time::sleep(Duration::from_millis(650)).await;
         }
-        bail!("等待对方切换中继超时")
+        bail!("Timed out waiting for peer to switch to relay")
     }
     pub async fn relay_body(&mut self) -> Result<String> {
         self.poll("body").await
@@ -358,7 +358,7 @@ impl Cloud {
 fn field(res: &Value, k: &str) -> Result<String> {
     Ok(res[k]
         .as_str()
-        .ok_or_else(|| anyhow!("配对响应不完整"))?
+        .ok_or_else(|| anyhow!("Incomplete signaling response"))?
         .into())
 }
 #[cfg(test)]

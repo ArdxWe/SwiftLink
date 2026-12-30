@@ -108,55 +108,68 @@ struct PermissionView: View {
   @ObservedObject var permissions: StartupPermissions
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      Label("准备连接", systemImage: "lock.shield.fill").font(.title.bold()).symbolRenderingMode(
-        .hierarchical
-      ).foregroundStyle(.blue)
-      Text("两台 Mac 都需要以下权限。检查通过后自动进入首页，每次共享仍需你确认。").foregroundStyle(.secondary)
-      row("屏幕录制", "共享这台 Mac 的主屏幕", permissions.capture) {
-        if !permissions.desktop.requestCapture() { openSettings("ScreenCapture") }
-        permissions.refresh()
+      HStack(spacing: 12) {
+        BrandMark(size: 30)
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Permissions").font(.system(size: 19, weight: .semibold))
+          Text("Required to share and control your Mac.").font(.callout).foregroundStyle(.secondary)
+        }
       }
-      row("辅助功能", "允许对方在你确认后操作键盘和鼠标", permissions.control) {
-        permissions.desktop.requestControlAccess()
-      }
-      if #available(macOS 15, *) {
-        row(
-          "本地网络",
-          permissions.network
-            ? "发现并直连局域网设备" : permissions.checking ? "正在检查局域网发现，请允许系统请求" : "未通过检查，请确认权限和网络连接",
-          permissions.network
-        ) {
-          openSettings("LocalNetwork")
+      VStack(spacing: 14) {
+        row("Screen Recording", "Capture display", "display", permissions.capture) {
+          if !permissions.desktop.requestCapture() { openSettings("ScreenCapture") }
+          permissions.refresh()
+        }
+        row("Accessibility", "Remote keyboard & mouse", "cursorarrow.click", permissions.control) {
+          permissions.desktop.requestControlAccess()
+        }
+        if #available(macOS 15, *) {
+          row(
+            "Local Network",
+            permissions.network ? "LAN discovery" : permissions.checking ? "Checking…" : "Allow in System Settings",
+            "wifi",
+            permissions.network
+          ) {
+            openSettings("LocalNetwork")
+          }
         }
       }
       Divider()
-      Text("请在「系统设置 → 隐私与安全性」中开启当前运行的 SwiftLink。若权限未生效，请退出并重新打开应用。")
-        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       HStack {
-        Button("退出") { NSApp.terminate(nil) }
+        Button("Quit") { NSApp.terminate(nil) }
         Spacer()
-        Button("重新检查") { permissions.refresh() }.buttonStyle(.borderedProminent)
+        Button("Recheck") { permissions.refresh() }.buttonStyle(.borderedProminent)
       }
-    }.frame(maxWidth: 540).padding(30).modifier(LinkSurface())
-      .frame(maxWidth: .infinity, maxHeight: .infinity).background(LinkBackground())
+    }
+    .frame(maxWidth: 460)
+    .padding(26)
+    .modifier(LinkSurface())
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(LinkBackground())
   }
 
-  private func row(_ title: String, _ detail: String, _ granted: Bool, action: @escaping () -> Void)
-    -> some View
-  {
-    HStack(spacing: 14) {
-      Image(systemName: granted ? "checkmark.circle.fill" : "circle")
-        .foregroundStyle(granted ? Color.green : .secondary).font(.title2)
-      VStack(alignment: .leading, spacing: 4) {
-        Text(title).font(.headline)
-        Text(detail).foregroundStyle(.secondary)
+  private func row(
+    _ title: String, _ detail: String, _ icon: String, _ granted: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    HStack(spacing: 12) {
+      ZStack {
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+          .fill((granted ? Color.green : Color.secondary).opacity(0.12))
+        Image(systemName: granted ? "checkmark" : icon)
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(granted ? Color.green : .secondary)
+      }
+      .frame(width: 34, height: 34)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title).font(.system(size: 14, weight: .medium))
+        Text(detail).font(.caption).foregroundStyle(.secondary)
       }
       Spacer()
       if granted {
-        Text("已开启").foregroundStyle(.green)
+        Text("Allowed").font(.caption.weight(.medium)).foregroundStyle(.green)
       } else {
-        Button("前往设置", action: action).buttonStyle(.borderedProminent).accessibilityLabel(
-          "开启" + title)
+        Button("Allow", action: action).buttonStyle(.borderedProminent).controlSize(.small)
       }
     }
   }
