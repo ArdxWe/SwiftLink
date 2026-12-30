@@ -29,6 +29,13 @@ const WHITE: u32 = 0xffffff;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+fn scale(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+unsafe fn window_dpi(hwnd: HWND) -> u32 {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { 96 } else { dpi }
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
@@ -51,6 +58,7 @@ struct App {
     buttons: [HWND; 5],
     font: HFONT,
     brand_icon: HICON,
+    dpi: u32,
     rt: tokio::runtime::Runtime,
     link: Option<Link>,
     page: Page,
@@ -76,9 +84,9 @@ unsafe fn rect(hwnd: HWND) -> RECT {
     GetClientRect(hwnd, &mut r);
     r
 }
-unsafe fn font(size: i32, bold: bool) -> HFONT {
+unsafe fn font(size: i32, bold: bool, dpi: u32) -> HFONT {
     CreateFontW(
-        -size,
+        -scale(size, dpi),
         0,
         0,
         0,
@@ -108,8 +116,17 @@ unsafe fn rounded(dc: HDC, r: RECT, c: u32, radius: i32) {
     SelectObject(dc, old);
     DeleteObject(b);
 }
-unsafe fn text(dc: HDC, mut r: RECT, label: &str, size: i32, color: u32, center: bool, bold: bool) {
-    let f = font(size, bold);
+unsafe fn text(
+    dc: HDC,
+    mut r: RECT,
+    label: &str,
+    size: i32,
+    dpi: u32,
+    color: u32,
+    center: bool,
+    bold: bool,
+) {
+    let f = font(size, bold, dpi);
     let old = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT as _);
     SetTextColor(dc, color);
@@ -164,25 +181,27 @@ fn bounds(x: i32, y: i32, w: i32, h: i32) -> RECT {
 }
 impl App {
     unsafe fn new(hwnd: HWND) -> Self {
+        let dpi = window_dpi(hwnd);
         let edit = child(
             hwnd,
             "EDIT",
             WS_TABSTOP | (ES_CENTER | ES_NUMBER | ES_AUTOHSCROLL) as u32,
             10,
         );
-        let f = font(21, true);
+        let f = font(21, true, dpi);
         SendMessageW(edit, WM_SETFONT, f as _, 1);
         SendMessageW(edit, EM_SETLIMITTEXT, 6, 0);
         SendMessageW(edit, EM_SETCUEBANNER, 1, wide("000000").as_ptr() as _);
         let video = child(hwnd, "STATIC", WS_DISABLED, 11);
         let buttons =
             std::array::from_fn(|i| child(hwnd, "BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, i + 1));
+        let icon = scale(32, dpi);
         let brand_icon = LoadImageW(
             GetModuleHandleW(null()),
             1 as *const u16,
             IMAGE_ICON,
-            32,
-            32,
+            icon,
+            icon,
             LR_SHARED,
         ) as HICON;
         Self {
@@ -192,6 +211,7 @@ impl App {
             buttons,
             font: f,
             brand_icon,
+            dpi,
             rt: tokio::runtime::Runtime::new().unwrap(),
             link: None,
             page: Page::Home,
@@ -221,10 +241,31 @@ impl App {
         place(h, r);
         InvalidateRect(h, null(), 1);
     }
+    unsafe fn apply_dpi(&mut self, dpi: u32) {
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        if self.dpi == dpi {
+            return;
+        }
+        let old = self.font;
+        self.dpi = dpi;
+        self.font = font(21, true, dpi);
+        SendMessageW(self.edit, WM_SETFONT, self.font as _, 1);
+        DeleteObject(old);
+        let icon = scale(32, dpi);
+        self.brand_icon = LoadImageW(
+            GetModuleHandleW(null()),
+            1 as *const u16,
+            IMAGE_ICON,
+            icon,
+            icon,
+            LR_SHARED,
+        ) as HICON;
+    }
     unsafe fn layout(&mut self) {
         let r = rect(self.hwnd);
         let (w, h) = (r.right, r.bottom);
         let (x, y) = (w / 2, h / 2);
+        let s = |v: i32| scale(v, self.dpi);
         for b in self.buttons {
             ShowWindow(b, SW_HIDE);
         }
@@ -236,14 +277,22 @@ impl App {
         }
         match self.page {
             Page::Home => {
-                self.button(2, "Generate Code", bounds(x - 313, y + 72, 274, 43));
-                place(self.edit, bounds(x + 41, y + 79, 156, 30));
-                self.button(3, "Join", bounds(x + 215, y + 72, 98, 43));
+                self.button(
+                    2,
+                    "Generate Code",
+                    bounds(x - s(313), y + s(72), s(274), s(43)),
+                );
+                place(self.edit, bounds(x + s(41), y + s(79), s(156), s(30)));
+                self.button(3, "Join", bounds(x + s(215), y + s(72), s(98), s(43)));
             }
             Page::View => {
                 if self.windowed.is_none() {
-                    self.button(4, "Full screen (F11)", bounds(w - 276, 9, 150, 34));
-                    self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
+                    self.button(
+                        4,
+                        "Full screen (F11)",
+                        bounds(w - s(276), s(9), s(150), s(34)),
+                    );
+                    self.button(5, "Disconnect", bounds(w - s(114), s(9), s(100), s(34)));
                 }
                 self.position_video();
             }
@@ -255,11 +304,19 @@ impl App {
                     } else {
                         "Disconnect"
                     },
-                    bounds(x - 60, y + 143, 120, 38),
+                    bounds(x - s(60), y + s(143), s(120), s(38)),
                 );
                 if self.page == Page::Verify(true) {
-                    self.button(2, "View Only", bounds(x - 205, y + 63, 177, 44));
-                    self.button(3, "Allow Control", bounds(x - 12, y + 63, 217, 44));
+                    self.button(
+                        2,
+                        "View Only",
+                        bounds(x - s(205), y + s(63), s(177), s(44)),
+                    );
+                    self.button(
+                        3,
+                        "Allow Control",
+                        bounds(x - s(12), y + s(63), s(217), s(44)),
+                    );
                 } else if self.page == Page::Share {
                     self.button(
                         4,
@@ -268,7 +325,7 @@ impl App {
                         } else {
                             "Allow Control"
                         },
-                        bounds(x - 100, y + 53, 200, 44),
+                        bounds(x - s(100), y + s(53), s(200), s(44)),
                     );
                 }
             }
@@ -278,6 +335,7 @@ impl App {
     unsafe fn draw(&self, dc: HDC, r: RECT) {
         let (w, h) = (r.right, r.bottom);
         let (x, y) = (w / 2, h / 2);
+        let s = |v: i32| scale(v, self.dpi);
         fill(
             dc,
             r,
@@ -297,7 +355,7 @@ impl App {
                 .map_or_else(String::new, |f| format!("{}×{}   ·   ", f.w, f.h));
             text(
                 dc,
-                bounds(20, 0, w - 305, 51),
+                bounds(s(20), 0, w - s(305), s(51)),
                 &format!(
                     "{}   ·   {size}{}",
                     self.route,
@@ -310,6 +368,7 @@ impl App {
                     }
                 ),
                 15,
+                self.dpi,
                 WHITE,
                 false,
                 true,
@@ -317,9 +376,10 @@ impl App {
             if self.last.is_none() {
                 text(
                     dc,
-                    bounds(0, y - 20, w, 40),
+                    bounds(0, y - s(20), w, s(40)),
                     "Waiting for video…",
                     16,
+                    self.dpi,
                     WHITE,
                     true,
                     false,
@@ -330,22 +390,28 @@ impl App {
         if !self.brand_icon.is_null() {
             DrawIconEx(
                 dc,
-                x - 348,
-                y - 201,
+                x - s(348),
+                y - s(201),
                 self.brand_icon,
-                32,
-                32,
+                s(32),
+                s(32),
                 0,
                 null_mut(),
                 DI_NORMAL,
             );
         } else {
-            rounded(dc, bounds(x - 348, y - 201, 32, 32), BLUE, 14);
+            rounded(
+                dc,
+                bounds(x - s(348), y - s(201), s(32), s(32)),
+                BLUE,
+                s(14),
+            );
             text(
                 dc,
-                bounds(x - 348, y - 202, 32, 32),
+                bounds(x - s(348), y - s(202), s(32), s(32)),
                 "S",
                 19,
+                self.dpi,
                 WHITE,
                 true,
                 true,
@@ -353,20 +419,26 @@ impl App {
         }
         text(
             dc,
-            bounds(x - 305, y - 205, 200, 40),
+            bounds(x - s(305), y - s(205), s(200), s(40)),
             "SwiftLink",
             22,
+            self.dpi,
             INK,
             false,
             true,
         );
         if self.page == Page::Home {
-            rounded(dc, bounds(x - 350, y - 145, 700, 296), WHITE, 32);
-            fill(dc, bounds(x, y - 109, 1, 220), BG);
+            rounded(
+                dc,
+                bounds(x - s(350), y - s(145), s(700), s(296)),
+                WHITE,
+                s(32),
+            );
+            fill(dc, bounds(x, y - s(109), s(1).max(1), s(220)), BG);
             for (cx, accent, tint, symbol, title, caption) in [
-                (x - 176, BLUE, 0xfceee6, "↑", "Share", "Host this PC"),
+                (x - s(176), BLUE, 0xfceee6, "↑", "Share", "Host this PC"),
                 (
-                    x + 176,
+                    x + s(176),
                     0xd9466d,
                     0xf9edf3,
                     "→",
@@ -374,48 +446,62 @@ impl App {
                     "Enter a 6-digit code",
                 ),
             ] {
-                rounded(dc, bounds(cx - 28, y - 96, 56, 56), tint, 24);
+                rounded(
+                    dc,
+                    bounds(cx - s(28), y - s(96), s(56), s(56)),
+                    tint,
+                    s(24),
+                );
                 text(
                     dc,
-                    bounds(cx - 28, y - 98, 56, 56),
+                    bounds(cx - s(28), y - s(98), s(56), s(56)),
                     symbol,
                     24,
+                    self.dpi,
                     accent,
                     true,
                     true,
                 );
                 text(
                     dc,
-                    bounds(cx - 169, y - 20, 338, 34),
+                    bounds(cx - s(169), y - s(20), s(338), s(34)),
                     title,
                     21,
+                    self.dpi,
                     INK,
                     true,
                     true,
                 );
                 text(
                     dc,
-                    bounds(cx - 169, y + 16, 338, 26),
+                    bounds(cx - s(169), y + s(16), s(338), s(26)),
                     caption,
                     14,
+                    self.dpi,
                     MUTED,
                     true,
                     false,
                 );
             }
-            fill(dc, bounds(x + 42, y + 113, 154, 2), 0xe6e1dc);
+            fill(dc, bounds(x + s(42), y + s(113), s(154), s(2).max(1)), 0xe6e1dc);
             text(
                 dc,
-                bounds(x - 344, y + 164, 690, 34),
+                bounds(x - s(344), y + s(164), s(690), s(34)),
                 &self.note,
                 14,
+                self.dpi,
                 MUTED,
                 false,
                 false,
             );
             return;
         }
-        rounded(dc, bounds(x - 350, y - 144, 700, 271), WHITE, 38);
+        rounded(
+            dc,
+            bounds(x - s(350), y - s(144), s(700), s(271)),
+            WHITE,
+            s(38),
+        );
         let (title, main, sub) = match self.page {
             Page::Verify(host) => (
                 "Verify PIN",
@@ -444,27 +530,30 @@ impl App {
         };
         text(
             dc,
-            bounds(x - 315, y - 120, 630, 34),
+            bounds(x - s(315), y - s(120), s(630), s(34)),
             title,
             17,
+            self.dpi,
             MUTED,
             true,
             true,
         );
         text(
             dc,
-            bounds(x - 315, y - 85, 630, 69),
+            bounds(x - s(315), y - s(85), s(630), s(69)),
             main,
             if main.len() == 6 { 50 } else { 32 },
+            self.dpi,
             if self.page == Page::Share { RED } else { BLUE },
             true,
             true,
         );
         text(
             dc,
-            bounds(x - 335, y - 6, 670, 40),
+            bounds(x - s(335), y - s(6), s(670), s(40)),
             sub,
             16,
+            self.dpi,
             INK,
             true,
             false,
@@ -715,7 +804,11 @@ impl App {
     unsafe fn position_video(&mut self) {
         if let Some(f) = &self.last {
             let r = rect(self.hwnd);
-            let bar = if self.windowed.is_some() { 0 } else { 52 };
+            let bar = if self.windowed.is_some() {
+                0
+            } else {
+                scale(52, self.dpi)
+            };
             if r.right < 1 || r.bottom <= bar {
                 return;
             }
@@ -967,18 +1060,23 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     }
     if msg == WM_GETMINMAXINFO {
         let m = &mut *(l as *mut MINMAXINFO);
-        m.ptMinTrackSize = POINT { x: 770, y: 514 };
+        let dpi = window_dpi(hwnd);
+        m.ptMinTrackSize = POINT {
+            x: scale(770, dpi),
+            y: scale(514, dpi),
+        };
         return 0;
     }
     if msg == WM_DRAWITEM {
         let item = &*(l as *const DRAWITEMSTRUCT);
         if item.CtlType == ODT_BUTTON {
+            let dpi = window_dpi(hwnd);
             let white = item.CtlID == 1 || item.CtlID == 5;
             fill(
                 item.hDC,
                 item.rcItem,
                 if white {
-                    if item.CtlID == 5 && item.rcItem.right <= 100 {
+                    if item.CtlID == 5 && item.rcItem.right <= scale(100, dpi) {
                         0x201910
                     } else {
                         BG
@@ -1002,13 +1100,14 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 } else {
                     color
                 },
-                18,
+                scale(18, dpi),
             );
             text(
                 item.hDC,
                 item.rcItem,
                 &label(item.hwndItem),
                 15,
+                dpi,
                 if item.CtlID == 1 { INK } else { WHITE },
                 true,
                 true,
@@ -1023,17 +1122,20 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         let Some(a) = slot.as_mut() else { return false };
         match msg {
             WM_PAINT => a.paint(),
-            WM_DPICHANGED if a.windowed.is_none() => {
-                let r = &*(l as *const RECT);
-                SetWindowPos(
-                    hwnd,
-                    null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            WM_DPICHANGED => {
+                a.apply_dpi((w & 0xffff) as u32);
+                if a.windowed.is_none() {
+                    let r = &*(l as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 a.layout();
                 a.present();
             }
@@ -1070,12 +1172,6 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             WM_KEYDOWN if a.page == Page::View && w == VK_F11 as usize => {
                 if l & (1 << 30) == 0 {
-                    a.toggle_fullscreen();
-                }
-            }
-            WM_KEYDOWN if a.windowed.is_some() && w == VK_ESCAPE as usize => {
-                a.release();
-                if a.windowed.is_some() {
                     a.toggle_fullscreen();
                 }
             }
@@ -1146,8 +1242,8 @@ pub fn run() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            (896 * GetDpiForSystem() / 96) as i32,
-            (592 * GetDpiForSystem() / 96) as i32,
+            scale(896, GetDpiForSystem()),
+            scale(592, GetDpiForSystem()),
             null_mut(),
             null_mut(),
             instance,
@@ -1165,7 +1261,6 @@ pub fn run() {
         let mut app = App::new(hwnd);
         app.layout();
         let edit = app.edit;
-        let font = app.font;
         APP.with(|s| {
             s.replace(Some(app));
         });
@@ -1195,8 +1290,8 @@ pub fn run() {
                     l.stop.send_replace(true);
                 }
                 a.rt.shutdown_timeout(std::time::Duration::from_secs(2));
+                DeleteObject(a.font);
             }
         });
-        DeleteObject(font);
     }
 }
