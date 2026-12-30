@@ -45,6 +45,7 @@ struct App {
     video: HWND,
     buttons: [HWND; 5],
     font: HFONT,
+    brand_icon: HICON,
     rt: tokio::runtime::Runtime,
     link: Option<Link>,
     page: Page,
@@ -168,12 +169,21 @@ impl App {
         let video = child(hwnd, "STATIC", WS_DISABLED, 11);
         let buttons =
             std::array::from_fn(|i| child(hwnd, "BUTTON", WS_TABSTOP | BS_OWNERDRAW as u32, i + 1));
+        let brand_icon = LoadImageW(
+            GetModuleHandleW(null()),
+            1 as *const u16,
+            IMAGE_ICON,
+            32,
+            32,
+            LR_SHARED,
+        ) as HICON;
         Self {
             hwnd,
             edit,
             video,
             buttons,
             font: f,
+            brand_icon,
             rt: tokio::runtime::Runtime::new().unwrap(),
             link: None,
             page: Page::Home,
@@ -296,16 +306,30 @@ impl App {
             }
             return;
         }
-        rounded(dc, bounds(x - 348, y - 201, 32, 32), BLUE, 14);
-        text(
-            dc,
-            bounds(x - 348, y - 202, 32, 32),
-            "S",
-            19,
-            WHITE,
-            true,
-            true,
-        );
+        if !self.brand_icon.is_null() {
+            DrawIconEx(
+                dc,
+                x - 348,
+                y - 201,
+                self.brand_icon,
+                32,
+                32,
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        } else {
+            rounded(dc, bounds(x - 348, y - 201, 32, 32), BLUE, 14);
+            text(
+                dc,
+                bounds(x - 348, y - 202, 32, 32),
+                "S",
+                19,
+                WHITE,
+                true,
+                true,
+            );
+        }
         text(
             dc,
             bounds(x - 305, y - 205, 200, 40),
@@ -888,11 +912,31 @@ pub fn run() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED);
         let instance = GetModuleHandleW(null());
         let class = wide("SwiftLinkDesktop");
+        let big_icon = LoadImageW(
+            instance,
+            1 as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        ) as HICON;
+        let small_icon = LoadImageW(
+            instance,
+            1 as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        ) as HICON;
         let wc = WNDCLASSW {
             hInstance: instance,
             lpfnWndProc: Some(wnd),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: if big_icon.is_null() {
+                LoadIconW(null_mut(), IDI_APPLICATION)
+            } else {
+                big_icon
+            },
             lpszClassName: class.as_ptr(),
             ..Default::default()
         };
@@ -915,6 +959,12 @@ pub fn run() {
         );
         if hwnd.is_null() {
             return;
+        }
+        if !big_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as _, big_icon as _);
+        }
+        if !small_icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as _, small_icon as _);
         }
         let mut app = App::new(hwnd);
         app.layout();
