@@ -4,7 +4,8 @@ SwiftLink  ·  Windows x64  ·  0.3.3
 2. Both peers should run Windows 0.3.3+ or macOS 0.8.4+. No account or manual setup required.
 3. Pairing requires internet access and an accurate system clock.
 4. On the host, click "Generate Code". On the controller, enter the 6-digit code within 3 minutes and click "Join". Verify the PIN matches on both screens, then approve "View Only" or "Allow Control" on the host. Disconnect immediately if the PIN does not match.
-5. Click the remote view to send input, press Esc to release focus, and click "Disconnect" (or Ctrl+Shift+F12) to end.
+5. Press F11 for full screen or to return to windowed mode. For sharp text, match the Mac stream resolution to the native Windows display resolution.
+6. Click the remote view to send input, press Esc to release focus, and click "Disconnect" (or Ctrl+Shift+F12) to end.
 
 Requirements: Windows 10/11 x64 (updated GPU drivers recommended). Hosting requires a single display and local approval. Direct UDP is preferred; if direct connection fails and relay is enabled on the server, SwiftLink falls back to TURN relay automatically (UDP 3478, 1-hour ephemeral credentials). Audio, file transfer, LAN pairing, unattended access, and elevated/UAC windows are not supported.
 
