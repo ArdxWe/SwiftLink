@@ -36,7 +36,7 @@ impl View {
                 pixels &= !1;
             }
             let mut offset = origin + (space - pixels) / 2;
-            let mut extent = if scale == 1.0 {
+            let extent = if scale == 1.0 {
                 pixels.max(2)
             } else if pixels < space || scale <= fit {
                 length
@@ -46,33 +46,11 @@ impl View {
             let mut start = (2 * ((focus * length as f64 - extent as f64 / 2.0) / 2.0).round() as i32)
                 .clamp(0, length - extent);
             // While the full frame still fits, honor the zoom anchor by moving
-            // the destination. Crop only if that placement would leave the client.
+            // the destination, clamped so the whole image stays inside the client.
             if extent == length && pixels < space {
                 let dest0 = offset - ((focus - 0.5) * pixels as f64).round() as i32;
-                let dest1 = dest0 + pixels;
-                if dest0 >= origin && dest1 <= origin + space {
-                    offset = dest0;
-                    start = 0;
-                } else {
-                    let vis0 = dest0.max(origin);
-                    let vis1 = dest1.min(origin + space);
-                    pixels = (vis1 - vis0).max(1);
-                    if scale == 1.0 && pixels > 1 {
-                        pixels &= !1;
-                    }
-                    offset = if scale == 1.0 && vis0 > origin { vis1 - pixels } else { vis0 };
-                    extent = if scale == 1.0 {
-                        pixels.max(2)
-                    } else {
-                        (2 * (pixels as f64 / (2.0 * scale)).round() as i32).clamp(2, length)
-                    };
-                    start = if scale == 1.0 {
-                        (offset - dest0).clamp(0, length - extent) & !1
-                    } else {
-                        (2 * (((vis0 - dest0) as f64 / scale) / 2.0).round() as i32)
-                            .clamp(0, length - extent)
-                    };
-                }
+                offset = dest0.clamp(origin, origin + space - pixels);
+                start = 0;
             }
             (offset, offset + pixels, start, start + extent)
         };
@@ -188,7 +166,8 @@ mod tests {
             Zoom::Scale(1.44),
             zoom.center_for(point, 1000, 500, 1.44),
         );
-        let kept = closer.remote(1000, 500);
-        assert!((kept.0 - point.0).abs() < 1e-3 && (kept.1 - point.1).abs() < 1e-3);
+        assert!(!closer.clipped());
+        assert!(closer.area.left >= window.left && closer.area.right <= window.right);
+        assert!(closer.area.top >= window.top && closer.area.bottom <= window.bottom);
     }
 }
