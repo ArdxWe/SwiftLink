@@ -72,11 +72,35 @@ fewer frames.
 
 ### Text clarity
 
-On Windows, use **F11** to toggle full screen. For a 1:1 view, select the
-Windows display's native resolution on the Mac before generating the code.
-The Apple Silicon x264 build honors 1440p over TURN with a 16 Mbps ceiling.
-Choose 1080p on slower connections. The standard Mac build still limits
-relay sessions to 1080p.
+On Windows, press **F11** for full screen and **F10** to switch between fit
+and 1:1. Ctrl + wheel zooms at the pointer. Ctrl + drag pans the zoomed view.
+Click the video to forward keystrokes directly to the remote input method.
+Esc or switching windows restores the Windows input method. With an updated
+Mac host, the viewer draws one arrow at the input position once the host
+confirms its cursor is excluded from capture. **F8** switches between that
+arrow and the captured cursor, which follows the host's cursor shape.
+Older hosts continue to use the captured cursor.
+Choose the capture resolution on the Mac before generating the code.
+Both Mac builds now honor the 1440p capture setting over TURN. The encoder
+and WebRTC can still reduce the actual rate as conditions change.
+
+| Mac capture | Direct start / ceiling | TURN start / ceiling |
+| --- | --- | --- |
+| 720p | 3 / 6 Mbps | 3 / 6 Mbps |
+| 1080p | 12 / 50 Mbps | 10 / 50 Mbps |
+| 1440p | 18 / 100 Mbps | 14 / 100 Mbps |
+
+During continuous motion, hover over the Mac stats. Compare complete desktop
+frames submitted to WebRTC (Capture), WebRTC source frames (Source), encoded
+frames and sent frames with the Windows viewer's incoming and decoded fps.
+The tooltip also shows encode time, average packet queue time, encoder target,
+bandwidth estimate and limitation reason when available. A low capture rate
+limits the entire pipeline. If capture stays high, check where fps drops and
+whether WebRTC reports a CPU or bandwidth limit.
+The Windows toolbar measures RTP payload rate, including resends,
+and counts missing sequence numbers remaining after the reorder deadline.
+Static screens can use much less bandwidth. A larger zoom cannot restore
+source detail lost during capture or encoding.
 
 Run the performance build with `--smoke --2k --text-probe --relay-budget --require-60`
 to compare a scrolling and stopped text region against its decoded luma plane.

@@ -7,14 +7,27 @@ enum Mode: Int, CaseIterable {
   case full = 1080
   case wide = 1440
   var fps: Int { 60 }
-  var bitrate: Int { self == .hd ? 5_000_000 : self == .full ? 12_000_000 : 22_000_000 }
-  var startBitrate: Int { self == .hd ? 2_500_000 : self == .full ? 6_000_000 : 10_000_000 }
+  // Allow headroom for text and motion without forcing the network to carry
+  // the peak bitrate when the desktop is still or the link is congested.
+  func videoBudget(relay: Bool) -> (start: Int, ceiling: Int) {
+    switch self {
+    case .hd: return (3_000_000, 6_000_000)
+    case .full: return (relay ? 10_000_000 : 12_000_000, 50_000_000)
+    case .wide: return (relay ? 14_000_000 : 18_000_000, 100_000_000)
+    }
+  }
   var width: Int { rawValue * 16 / 9 }
 }
 final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   let source: RTCVideoSource
   let capturer: RTCVideoCapturer
+  private let frameLock = NSLock()
+  private var submitted = 0
+  var submittedFrames: Int { frameLock.withLock { submitted } }
   var stream: SCStream?
+  private var configuration: SCStreamConfiguration?
+  @MainActor private var wantsCursor = true
+  @MainActor private var updatingCursor = false
   var onStop: (() -> Void)?
   let queue = DispatchQueue(label: "SwiftLink.screen", qos: .userInteractive)
   init(_ factory: RTCPeerConnectionFactory) {
@@ -45,6 +58,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     cfg.capturesAudio = false
     let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
     self.stream = stream
+    configuration = cfg
     try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
     try await stream.startCapture()
     if Task.isCancelled {
@@ -52,9 +66,31 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
       throw CancellationError()
     }
   }
+  // Serialize configuration changes when the viewer rapidly gains/loses focus.
+  // Only acknowledge a cursor-free stream after ScreenCaptureKit accepts it.
+  @MainActor func setCursorVisible(_ visible: Bool, applied: @escaping (Bool) -> Void) {
+    wantsCursor = visible
+    guard let stream, let cfg = configuration, !updatingCursor else { return }
+    updatingCursor = true
+    Task { @MainActor in
+      defer { updatingCursor = false }
+      while self.stream === stream, cfg.showsCursor != wantsCursor {
+        let previous = cfg.showsCursor
+        cfg.showsCursor = wantsCursor
+        do {
+          try await stream.updateConfiguration(cfg)
+        } catch {
+          cfg.showsCursor = previous
+          break
+        }
+      }
+      if self.stream === stream { applied(cfg.showsCursor) }
+    }
+  }
   @MainActor func stop() {
     stream?.stopCapture(completionHandler: nil)
     stream = nil
+    configuration = nil
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) { onStop?() }
   func stream(
@@ -73,6 +109,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let frame = RTCVideoFrame(
       buffer: RTCCVPixelBuffer(pixelBuffer: image), rotation: ._0,
       timeStampNs: timestamp)
+    frameLock.withLock { submitted += 1 }
     source.capturer(capturer, didCapture: frame)
   }
 }

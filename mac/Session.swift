@@ -415,9 +415,17 @@ import WebRTC
     refreshAccess()
     if enabled && canControl { grant = desktop.grant() }
     control = grant != 0
+    if !control { setViewerCursor(false) }
     status = control ? "Sharing · Control enabled" : "Sharing · View only"
     if enabled && !control { status = "View only · Check Accessibility permission" }
     peer?.send(Data((control ? "control" : "view").utf8))
+  }
+  private func setViewerCursor(_ local: Bool) {
+    guard let p = peer, p.host, phase == .sharing else { return }
+    p.screen?.setCursorVisible(!local) { [weak self, weak p] visible in
+      guard let p, self?.peer === p, self?.control == true else { return }
+      p.send(Data((visible ? "cursor-v1:video" : "cursor-v1:local").utf8))
+    }
   }
   private func watch(_ value: String) {
     guard !host, phase == .verify || phase == .watching, peer?.video != nil else { return }
@@ -466,6 +474,10 @@ import WebRTC
       return
     }
     guard grant != 0 else { return }
+    if !move, command == "cursor-v1:local" || command == "cursor-v1:video" {
+      setViewerCursor(command == "cursor-v1:local")
+      return
+    }
     let accepted = desktop.send(grant, data, move: move)
     if !accepted { end("Input authorization invalid") }
   }

@@ -243,7 +243,12 @@ impl Renderer {
         }
     }
 
-    pub fn show(&mut self, f: &Frame, viewport: (u32, u32)) -> windows::core::Result<()> {
+    pub fn show(
+        &mut self,
+        f: &Frame,
+        viewport: (u32, u32),
+        source: windows_sys::Win32::Foundation::RECT,
+    ) -> windows::core::Result<()> {
         if self.viewport != viewport {
             // Per-frame target views have been dropped before Present. Keep the
             // source textures and decoder at their original resolution.
@@ -339,6 +344,12 @@ impl Renderer {
                 pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
                 ..Default::default()
             };
+            let crop = RECT {
+                left: source.left, top: source.top, right: source.right, bottom: source.bottom,
+            };
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &self.processor, 0, true, Some(&crop),
+            );
             let blt_res = self.video_context.VideoProcessorBlt(
                 &self.processor,
                 &output_view,
@@ -376,7 +387,15 @@ fn resize_video_surface() {
         for (w, h) in [(320, 180), (1280, 720), (801, 451), (320, 180)] {
             assert_ne!(MoveWindow(window, 0, 0, w, h, 0), 0);
             let size = (w as u32, h as u32);
-            renderer.show(&frame, size).unwrap();
+            let full = windows_sys::Win32::Foundation::RECT {
+                left: 0, top: 0, right: 640, bottom: 360,
+            };
+            let crop = windows_sys::Win32::Foundation::RECT {
+                left: 160, top: 90, right: 480, bottom: 270,
+            };
+            for source in [full, crop, full] {
+                renderer.show(&frame, size, source).unwrap();
+            }
             let desc = renderer.swap.GetDesc().unwrap().BufferDesc;
             assert_eq!((desc.Width, desc.Height), size);
         }
