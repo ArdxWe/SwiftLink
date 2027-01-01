@@ -1,6 +1,6 @@
 use crate::Event;
 use anyhow::{Context, Result, bail, ensure};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::{
     process::Stdio,
     sync::{
@@ -15,8 +15,8 @@ use tokio::{
     sync::mpsc,
 };
 use webrtc::{
-    media::{Sample, io::sample_builder::SampleBuilder},
-    rtp::codecs::h264::H264Packet,
+    media::Sample,
+    rtp::{codecs::h264::H264Packet, packet::Packet, packetizer::Depacketizer},
     track::{
         track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
     },
@@ -689,6 +689,114 @@ async fn read_y4m_frame(
     })
 }
 
+// SampleBuilder needs the next timestamp to compute duration. The live viewer
+// doesn't use durations, so release an intact frame on its RTP marker instead.
+const REORDER_WAIT: Duration = Duration::from_millis(35);
+
+#[derive(Default)]
+struct LiveVideo {
+    next: Option<u16>,
+    waiting: std::collections::HashMap<u16, Packet>,
+    gap: Option<tokio::time::Instant>,
+    timestamp: Option<u32>,
+    fragments: Vec<Bytes>,
+    size: usize,
+    damaged: bool,
+    request_keyframe: bool,
+}
+
+impl LiveVideo {
+    fn push(&mut self, packet: Packet) {
+        let seq = packet.header.sequence_number;
+        let next = *self.next.get_or_insert(seq);
+        if seq.wrapping_sub(next) < 0x8000 {
+            self.waiting.entry(seq).or_insert(packet);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Bytes> {
+        while !self.waiting.is_empty() {
+            let mut seq = self.next?;
+            if !self.waiting.contains_key(&seq) {
+                let since = self.gap.get_or_insert_with(tokio::time::Instant::now);
+                if self.waiting.len() < 128 && since.elapsed() < REORDER_WAIT {
+                    return None;
+                }
+                seq = *self.waiting.keys().min_by_key(|n| n.wrapping_sub(seq))?;
+                self.damaged = true;
+                self.request_keyframe = true;
+            }
+            self.gap = None;
+            let packet = self.waiting.remove(&seq)?;
+            self.next = Some(seq.wrapping_add(1));
+            if packet.payload.is_empty() {
+                continue;
+            }
+            let ts = packet.header.timestamp;
+            if self.timestamp.is_some_and(|old| old != ts) {
+                // A missing marker invalidates the unfinished picture.
+                self.fragments.clear();
+                self.size = 0;
+                self.request_keyframe = true;
+                self.damaged = false;
+            }
+            self.timestamp = Some(ts);
+            self.size = self.size.saturating_add(packet.payload.len());
+            self.damaged |= self.size > 8_000_000 || self.fragments.len() >= 8192;
+            if !self.damaged {
+                self.fragments.push(packet.payload);
+            }
+            if !packet.header.marker {
+                continue;
+            }
+            self.timestamp = None;
+            let picture = if self.damaged { None } else { self.assemble() };
+            self.fragments.clear();
+            self.size = 0;
+            self.damaged = false;
+            if picture.is_some() {
+                return picture;
+            }
+            self.request_keyframe = true;
+        }
+        None
+    }
+
+    fn assemble(&self) -> Option<Bytes> {
+        let mut h264 = H264Packet::default();
+        let mut data = BytesMut::with_capacity(self.size + 32);
+        let mut fragmented = false;
+        for part in &self.fragments {
+            // A FU-A continuation requires an open fragment, and a fresh
+            // NAL must not interrupt one.
+            if h264.is_partition_head(part) == fragmented {
+                return None;
+            }
+            if part[0] & 31 == 24 {
+                // Validate each length prefix before handing STAP-A to the codec.
+                let mut rest = &part[1..];
+                while !rest.is_empty() {
+                    let len = u16::from_be_bytes([rest[0], *rest.get(1)?]) as usize;
+                    if len == 0 {
+                        return None;
+                    }
+                    rest = rest.get(2 + len..)?;
+                }
+            }
+            let nal = h264.depacketize(part).ok()?;
+            fragmented = nal.is_empty();
+            data.extend_from_slice(&nal);
+        }
+        if fragmented || data.is_empty() {
+            return None;
+        }
+        // Signal the boundary to FFmpeg's Annex B parser even if the desktop
+        // becomes idle and no new slice arrives for hundreds of milliseconds.
+        data.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+        Some(data.freeze())
+    }
+}
+
 pub async fn display(
     track: Arc<TrackRemote>,
     frames: tokio::sync::watch::Sender<Option<Arc<Frame>>>,
@@ -714,6 +822,11 @@ pub async fn display(
             "-i",
             "pipe:0",
             "-an",
+            // Enhance text edges on luma only, without sharpening chroma noise.
+            "-filter_threads",
+            "4",
+            "-vf",
+            "unsharp=3:3:0.55:3:3:0",
             "-pix_fmt",
             "yuv420p",
             "-fps_mode",
@@ -767,21 +880,31 @@ pub async fn display(
         Ok::<(), anyhow::Error>(())
     };
     let feed = async {
-        let mut builder = SampleBuilder::new(128, H264Packet::default(), 90000)
-            .with_max_time_delay(Duration::from_millis(35));
-        let mut last = tokio::time::Instant::now();
+        let mut builder = LiveVideo::default();
+        let mut last = tokio::time::Instant::now() - Duration::from_secs(1);
         loop {
-            let (pkt, _) = track.read_rtp().await?;
-            builder.push(pkt);
-            while let Some(s) = builder.pop() {
-                if s.prev_dropped_packets > 0 && last.elapsed() > Duration::from_millis(200) {
-                    let _=pc.write_rtcp(&[Box::new(webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication{sender_ssrc:0,media_ssrc:track.ssrc()})]).await;
-                    last = tokio::time::Instant::now();
+            if let Some(since) = builder.gap {
+                let until = since + REORDER_WAIT;
+                if let Ok(packet) = tokio::time::timeout_at(until, track.read_rtp()).await {
+                    builder.push(packet?.0);
                 }
-                if let Some(bt709) = annexb_bt709(&s.data) {
+            } else {
+                builder.push(track.read_rtp().await?.0);
+            }
+            while let Some(data) = builder.pop() {
+                if let Some(bt709) = annexb_bt709(&data) {
                     matrix.store(bt709, Ordering::Relaxed);
                 }
-                input.write_all(&s.data).await?;
+                input.write_all(&data).await?;
+            }
+            if builder.request_keyframe && last.elapsed() > Duration::from_millis(200) {
+                use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+                let _ = pc.write_rtcp(&[Box::new(PictureLossIndication {
+                    sender_ssrc: 0,
+                    media_ssrc: track.ssrc(),
+                })]).await;
+                last = tokio::time::Instant::now();
+                builder.request_keyframe = false;
             }
         }
         #[allow(unreachable_code)]
@@ -794,6 +917,43 @@ pub async fn display(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn packet(seq: u16, timestamp: u32, marker: bool, payload: &'static [u8]) -> Packet {
+        let mut p = Packet::default();
+        p.header.sequence_number = seq;
+        p.header.timestamp = timestamp;
+        p.header.marker = marker;
+        p.payload = Bytes::from_static(payload);
+        p
+    }
+
+    #[test]
+    fn renders_on_marker_across_reorder_and_sequence_wrap() {
+        let mut stream = LiveVideo::default();
+        stream.push(packet(65534, 1, false, &[0x7c, 0x85, 11]));
+        assert!(stream.pop().is_none());
+        stream.push(packet(0, 1, true, &[0x7c, 0x45, 33]));
+        assert!(stream.pop().is_none());
+        stream.push(packet(65535, 1, false, &[0x7c, 5, 22]));
+        assert_eq!(&stream.pop().unwrap()[..], &[0,0,0,1,0x65,11,22,33,0,0,0,1,9,0xf0]);
+        stream.push(packet(0, 1, true, &[0x7c, 0x45, 33]));
+        assert!(stream.pop().is_none());
+        assert!(!stream.request_keyframe);
+    }
+
+    #[test]
+    fn drops_incomplete_picture_and_recovers_after_gap() {
+        let mut stream = LiveVideo::default();
+        stream.push(packet(1, 10, false, &[0x7c, 0x85, 11]));
+        stream.push(packet(3, 10, true, &[0x7c, 0x45, 33]));
+        stream.push(packet(4, 20, true, &[0x65, 42, 43]));
+        assert!(stream.pop().is_none());
+        stream.gap = Some(tokio::time::Instant::now() - REORDER_WAIT);
+        assert!(stream.pop().unwrap().starts_with(&[0,0,0,1,0x65,42,43]));
+        assert!(stream.request_keyframe);
+        stream.push(packet(5, 30, true, &[24, 0, 1, 0x67, 0]));
+        assert!(stream.pop().is_none());
+    }
 
     #[test]
     fn fits_large_display_to_even_cap() {

@@ -19,7 +19,7 @@ const FRAME_READY: u32 = WM_APP + 1;
 const EVENT_READY: u32 = WM_APP + 2;
 const TIMER_TICK: usize = 1;
 const TIMER_MOVE: usize = 2;
-const MOVE_INTERVAL: Duration = Duration::from_millis(8);
+const MOVE_INTERVAL: Duration = Duration::from_millis(4);
 const BLUE: u32 = 0xeb6325;
 const INK: u32 = 0x261c17;
 const MUTED: u32 = 0x7c726b;
@@ -60,6 +60,7 @@ struct App {
     route: &'static str,
     control: bool,
     focused: bool,
+    upscale: bool,
     seq: u64,
     last_move: Option<Instant>,
     pending_move: Option<(f64, f64)>,
@@ -201,6 +202,7 @@ impl App {
             route: "Direct UDP",
             control: false,
             focused: false,
+            upscale: false,
             seq: 0,
             last_move: None,
             pending_move: None,
@@ -242,6 +244,8 @@ impl App {
             }
             Page::View => {
                 if self.windowed.is_none() {
+                    self.button(1, if self.upscale { "Use 1:1" } else { "Fit window" },
+                                bounds(w - 406, 9, 120, 34));
                     self.button(4, "Full screen (F11)", bounds(w - 276, 9, 150, 34));
                     self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
                 }
@@ -297,14 +301,14 @@ impl App {
                 .map_or_else(String::new, |f| format!("{}×{}   ·   ", f.w, f.h));
             text(
                 dc,
-                bounds(20, 0, w - 305, 51),
+                bounds(20, 0, w - 435, 51),
                 &format!(
                     "{}   ·   {size}{}",
                     self.route,
                     if self.focused {
                         "Controlling   ·   Esc to release"
                     } else if self.control {
-                        "Control enabled   ·   Click to interact"
+                        "Click to control"
                     } else {
                         "View only"
                     }
@@ -484,6 +488,12 @@ impl App {
         DeleteDC(mem);
         EndPaint(self.hwnd, &ps);
     }
+    unsafe fn toggle_scale(&mut self) {
+        self.upscale = !self.upscale;
+        SetFocus(self.hwnd);
+        self.layout();
+        self.present();
+    }
     unsafe fn leave_fullscreen(&mut self) {
         if let Some((style, placement)) = self.windowed.take() {
             SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
@@ -548,6 +558,7 @@ impl App {
         self.present();
     }
     unsafe fn stop(&mut self) {
+        self.restore_pointer();
         self.leave_fullscreen();
         if let Some(link) = self.link.take() {
             link.stop.send_replace(true);
@@ -636,6 +647,7 @@ impl App {
             return Ok(());
         }
         match (self.page, id) {
+            (Page::View, 1) => self.toggle_scale(),
             (Page::View, 4) => self.toggle_fullscreen(),
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {
@@ -675,6 +687,7 @@ impl App {
                     self.control = enabled;
                 }
                 Event::Watching(enabled) => {
+                    self.restore_pointer();
                     if self.page != Page::View {
                         SetFocus(self.hwnd);
                     }
@@ -719,7 +732,7 @@ impl App {
             if r.right < 1 || r.bottom <= bar {
                 return;
             }
-            let (w, h) = fit_video(r.right, r.bottom - bar, f.w, f.h);
+            let (w, h) = video_size(r.right, r.bottom - bar, f.w, f.h, self.upscale);
             self.area = bounds((r.right - w) / 2, (r.bottom + bar - h) / 2, w, h);
             place(self.video, self.area);
         }
@@ -793,13 +806,22 @@ impl App {
             }
         }
     }
-    unsafe fn release(&mut self) {
+    unsafe fn restore_pointer(&mut self) {
         self.pending_move = None;
+        self.last_move = None;
         KillTimer(self.hwnd, TIMER_MOVE);
         if self.focused {
             self.focused = false;
+            if GetCapture() == self.hwnd {
+                ReleaseCapture();
+            }
+            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+        }
+    }
+    unsafe fn release(&mut self) {
+        if self.focused {
+            self.restore_pointer();
             self.input(false, json!({"kind":"reset"}));
-            ReleaseCapture();
             self.repaint();
         }
     }
@@ -830,12 +852,18 @@ impl App {
         let r = self.area;
         let (x, y) = ((l as i16) as i32, ((l >> 16) as i16) as i32);
         let down = matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
-        let inside = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        let inside = in_video(r, x, y);
         if down && inside {
             SetFocus(self.hwnd);
             SetCapture(self.hwnd);
-            self.focused = true;
-            self.repaint();
+            if !self.focused {
+                self.focused = true;
+                self.repaint();
+            }
+        }
+        // During a drag Windows skips WM_SETCURSOR while we own capture.
+        if self.focused && GetCapture() == self.hwnd {
+            SetCursor(if inside { null_mut() } else { LoadCursorW(null_mut(), IDC_ARROW) });
         }
         if !self.focused || (!inside && GetCapture() != self.hwnd) {
             return;
@@ -878,6 +906,8 @@ impl App {
         };
         if !down {
             ReleaseCapture();
+        } else {
+            self.last_move = None;
         }
         self.seq += 1;
         self.input(
@@ -891,7 +921,13 @@ unsafe fn label(h: HWND) -> String {
     let n = GetWindowTextW(h, buf.as_mut_ptr(), 160);
     String::from_utf16_lossy(&buf[..n as usize])
 }
-fn fit_video(width: i32, height: i32, source_w: u32, source_h: u32) -> (i32, i32) {
+fn in_video(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+fn video_size(width: i32, height: i32, source_w: u32, source_h: u32, upscale: bool) -> (i32, i32) {
+    if !upscale && width >= source_w as i32 && height >= source_h as i32 {
+        return (source_w as i32, source_h as i32);
+    }
     let scale = (width as f64 / source_w as f64).min(height as f64 / source_h as f64);
     (
         ((source_w as f64 * scale).round() as i32).max(1),
@@ -901,6 +937,13 @@ fn fit_video(width: i32, height: i32, source_w: u32, source_h: u32) -> (i32, i32
 
 #[test]
 fn video_fits_both_axes() {
+    let fit_video = |w, h, sw, sh| video_size(w, h, sw, sh, true);
+    assert_eq!(video_size(3840, 2160, 2560, 1440, false), (2560, 1440));
+    assert_eq!(video_size(3840, 2160, 2560, 1440, true), (3840, 2160));
+    assert_eq!(video_size(960, 600, 2560, 1440, false), (960, 540));
+    let area = bounds(640, 360, 2560, 1440);
+    assert!(in_video(area, 640, 360) && in_video(area, 3199, 1799));
+    assert!(!in_video(area, 639, 360) && !in_video(area, 3200, 1800));
     assert_eq!(fit_video(1920, 1080, 1920, 1080), (1920, 1080));
     assert_eq!(fit_video(2560, 1440, 2560, 1440), (2560, 1440));
     assert_eq!(fit_video(3440, 1440, 2560, 1440), (2560, 1440));
@@ -1016,6 +1059,20 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             return 1;
         }
     }
+    if msg == WM_SETCURSOR && l as u16 == HTCLIENT as u16 {
+        let hide = APP.with(|cell| {
+            let Ok(slot) = cell.try_borrow() else { return false };
+            let Some(a) = slot.as_ref() else { return false };
+            let mut point = POINT::default();
+            a.page == Page::View && a.control && a.focused
+                && GetCursorPos(&mut point) != 0 && ScreenToClient(hwnd, &mut point) != 0
+                && in_video(a.area, point.x, point.y)
+        });
+        if hide {
+            SetCursor(null_mut());
+            return 1;
+        }
+    }
     let handled = APP.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
             return false;
@@ -1051,7 +1108,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.repaint();
                 }
             }
-            WM_KILLFOCUS => a.release(),
+            WM_KILLFOCUS | WM_CANCELMODE | WM_CAPTURECHANGED => a.release(),
             WM_DISPLAYCHANGE | WM_HOTKEY => a.stop(),
             WM_WTSSESSION_CHANGE
                 if matches!(
@@ -1068,6 +1125,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             {
                 a.mouse(msg, w, l)
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN if a.page == Page::View && w == VK_F10 as usize => {
+                if l & (1 << 30) == 0 {
+                    a.toggle_scale();
+                }
+            }
+            WM_KEYUP | WM_SYSKEYUP if a.page == Page::View && w == VK_F10 as usize => {}
             WM_KEYDOWN if a.page == Page::View && w == VK_F11 as usize => {
                 if l & (1 << 30) == 0 {
                     a.toggle_fullscreen();

@@ -114,6 +114,41 @@ pub async fn run(
     let _ = timeout(Duration::from_secs(2), cloud.close()).await;
     result
 }
+// When the network stalls, keep only the newest position between reliable
+// events. Never skip a button transition or move a drag across its release.
+async fn next_action(rx: &mut mpsc::Receiver<Action>, saved: &mut Option<Action>) -> Option<Action> {
+    if saved.is_some() {
+        return saved.take();
+    }
+    let mut action = rx.recv().await?;
+    while matches!(action, Action::Input(true, _)) {
+        match rx.try_recv() {
+            Ok(next @ Action::Input(true, _)) => action = next,
+            Ok(next) => {
+                *saved = Some(next);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(action)
+}
+
+#[tokio::test]
+async fn drag_preserves_button_order() {
+    let (tx, mut rx) = mpsc::channel(8);
+    for (moving, value) in [(false, "down"), (true, "old"), (true, "new"), (false, "up"), (true, "after")] {
+        tx.try_send(Action::Input(moving, value.into())).unwrap();
+    }
+    let mut saved = None;
+    for expected in ["down", "new", "up", "after"] {
+        let Some(Action::Input(_, data)) = next_action(&mut rx, &mut saved).await else {
+            panic!("missing input");
+        };
+        assert_eq!(data, expected);
+    }
+}
+
 async fn connected(
     p: &mut Peer,
     host: bool,
@@ -133,6 +168,7 @@ async fn connected(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut deadline = Instant::now() + Duration::from_secs(180);
     let mut count = 0;
+    let mut saved = None;
     loop {
         tokio::select! {
          _=timer.tick()=>{
@@ -156,7 +192,7 @@ async fn connected(
                started=true;grant.control=data==b"control"[..];ev.send(Event::Watching(grant.control))?;
            }
          }
-         act=rx.recv()=>match act{
+         act=next_action(rx, &mut saved)=>match act{
            None=>return Ok(()),
            Some(Action::Allow(enabled)) if host=>{
                if !started{
