@@ -12,8 +12,8 @@ enum Mode: Int, CaseIterable {
   func videoBudget(relay: Bool) -> (start: Int, ceiling: Int) {
     switch self {
     case .hd: return (3_000_000, 6_000_000)
-    case .full: return relay ? (10_000_000, 18_000_000) : (12_000_000, 20_000_000)
-    case .wide: return relay ? (14_000_000, 26_000_000) : (18_000_000, 32_000_000)
+    case .full: return (relay ? 10_000_000 : 12_000_000, 50_000_000)
+    case .wide: return (relay ? 14_000_000 : 18_000_000, 100_000_000)
     }
   }
   var width: Int { rawValue * 16 / 9 }
@@ -21,6 +21,9 @@ enum Mode: Int, CaseIterable {
 final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
   let source: RTCVideoSource
   let capturer: RTCVideoCapturer
+  private let frameLock = NSLock()
+  private var submitted = 0
+  var submittedFrames: Int { frameLock.withLock { submitted } }
   var stream: SCStream?
   var onStop: (() -> Void)?
   let queue = DispatchQueue(label: "SwiftLink.screen", qos: .userInteractive)
@@ -80,6 +83,7 @@ final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {
     let frame = RTCVideoFrame(
       buffer: RTCCVPixelBuffer(pixelBuffer: image), rotation: ._0,
       timeStampNs: timestamp)
+    frameLock.withLock { submitted += 1 }
     source.capturer(capturer, didCapture: frame)
   }
 }

@@ -33,3 +33,17 @@ python3 windows/package.py .cache/windows/ffmpeg-9.1.zip windows/target/x86_64-p
   - Unit tests: `(cd windows && cargo test --locked)`
   - Interop tests (synthetic video): `bash windows/tests/interop.sh`
   - Relay fallback tests: `SWIFTLINK_TEST_RELAY=1 bash windows/tests/interop.sh`
+
+### Windows viewer throughput
+
+Place `ffmpeg.exe` next to the release test executable. From `windows/`, run
+the following in PowerShell to measure synthetic H.264 over direct UDP and
+local TURN. Use `50` for 1080p or `100` for 1440p. The default is 16 Mbps
+at 1080p. This measures decoding after warmup and excludes desktop capture,
+rendering and WAN conditions.
+
+```powershell
+$env:SWIFTLINK_TEST_MBPS = '50'
+cargo test --release --locked throughput -- --ignored --test-threads=1 --nocapture
+Remove-Item Env:SWIFTLINK_TEST_MBPS
+```

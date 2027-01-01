@@ -81,13 +81,17 @@ and WebRTC can still reduce the actual rate as conditions change.
 | Mac capture | Direct start / ceiling | TURN start / ceiling |
 | --- | --- | --- |
 | 720p | 3 / 6 Mbps | 3 / 6 Mbps |
-| 1080p | 12 / 20 Mbps | 10 / 18 Mbps |
-| 1440p | 18 / 32 Mbps | 14 / 26 Mbps |
+| 1080p | 12 / 50 Mbps | 10 / 50 Mbps |
+| 1440p | 18 / 100 Mbps | 14 / 100 Mbps |
 
-During continuous motion, compare the Mac's source and encoded fps with the
-Windows viewer's complete incoming and decoded fps. Hover over the Mac stats
-to see the encoder target, bandwidth estimate and limitation reason when
-available. The Windows toolbar measures RTP payload rate, including resends,
+During continuous motion, hover over the Mac stats. Compare complete desktop
+frames submitted to WebRTC (Capture), WebRTC source frames (Source), encoded
+frames and sent frames with the Windows viewer's incoming and decoded fps.
+The tooltip also shows encode time, average packet queue time, encoder target,
+bandwidth estimate and limitation reason when available. A low capture rate
+limits the entire pipeline. If capture stays high, check where fps drops and
+whether WebRTC reports a CPU or bandwidth limit.
+The Windows toolbar measures RTP payload rate, including resends,
 and counts missing sequence numbers remaining after the reorder deadline.
 Static screens can use much less bandwidth. A larger zoom cannot restore
 source detail lost during capture or encoding.

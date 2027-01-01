@@ -190,7 +190,12 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     motion.close()
     pc.close()
   }
-  private var last: (time: Double, bytes: Double, frames: Double, source: Double?, encode: Double)?
+  private struct VideoSample {
+    let time, bytes, frames, encode: Double
+    let submitted: Int?
+    let source, sent, packets, sendDelay: Double?
+  }
+  private var last: VideoSample?
   private(set) var details = ""
   private(set) var summary = ""
   func verify() async throws -> Bool {
@@ -234,28 +239,47 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     if let stats = all.values.first(where: {
       $0.type == (host ? "outbound-rtp" : "inbound-rtp") && $0.values["frameWidth"] != nil
     }) {
-      func num(_ key: String) -> Double { (stats.values[key] as? NSNumber)?.doubleValue ?? 0 }
+      func value(_ key: String) -> Double? { (stats.values[key] as? NSNumber)?.doubleValue }
+      func num(_ key: String) -> Double { value(key) ?? 0 }
       let bytes = num(host ? "bytesSent" : "bytesReceived")
       let frames = num(host ? "framesEncoded" : "framesDecoded")
       let source = all.values.first { $0.type == "media-source" && $0.values["frames"] != nil }
       let captured = (source?.values["frames"] as? NSNumber)?.doubleValue
       let encode = num("totalEncodeTime")
       let now = report.timestamp_us / 1e6
-      if let last, now > last.time {
+      let sample = VideoSample(
+        time: now, bytes: bytes, frames: frames, encode: encode,
+        submitted: screen?.submittedFrames, source: captured, sent: value("framesSent"),
+        packets: value("packetsSent"), sendDelay: value("totalPacketSendDelay"))
+      if let last, now > last.time, frames >= last.frames, bytes >= last.bytes {
         let dt = now - last.time
         summary += String(
           format: "  ·  H.264  %.0f×%.0f  ·  %.0f fps  ·  %.1f Mbps", num("frameWidth"),
           num("frameHeight"), (frames - last.frames) / dt, (bytes - last.bytes) * 8e-6 / dt)
         if host {
-          var parts = [String]()
+          var rates = [String]()
+          if let submitted = sample.submitted, let previous = last.submitted {
+            rates.append(String(format: "Capture %.1f fps", Double(submitted - previous) / dt))
+          }
           if let captured, let previous = last.source, captured >= previous {
-            parts.append(String(format: "Source %.1f fps", (captured - previous) / dt))
+            rates.append(String(format: "Source %.1f fps", (captured - previous) / dt))
           }
           let count = frames - last.frames
-          parts.append(String(format: "Encoded %.1f fps", count / dt))
-          if count > 0, encode > last.encode {
-            parts.append(String(format: "%.1f ms/frame", 1000 * (encode - last.encode) / count))
+          rates.append(String(format: "Encoded %.1f fps", count / dt))
+          if let sent = sample.sent, let previous = last.sent, sent >= previous {
+            rates.append(String(format: "Sent %.1f fps", (sent - previous) / dt))
           }
+          var timing = [String]()
+          if count > 0, encode > last.encode {
+            timing.append(String(format: "Encode %.1f ms/frame", 1000 * (encode - last.encode) / count))
+          }
+          if let delay = sample.sendDelay, let oldDelay = last.sendDelay, delay >= oldDelay,
+            let packets = sample.packets, let oldPackets = last.packets, packets > oldPackets
+          {
+            let ms = 1000 * (delay - oldDelay) / (packets - oldPackets)
+            timing.append(String(format: "Send queue %.1f ms/packet", ms))
+          }
+          var parts = [String]()
           if let available, available > 0 {
             parts.append(String(format: "Bandwidth estimate %.1f Mbps", available * 1e-6))
           }
@@ -266,10 +290,11 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
           if let reason = stats.values["qualityLimitationReason"] as? String {
             parts.append("Limiter: " + reason)
           }
-          details = parts.joined(separator: " · ")
+          details = [rates, timing, parts].filter { !$0.isEmpty }
+            .map { $0.joined(separator: " · ") }.joined(separator: "\n")
         }
       }
-      last = (now, bytes, frames, captured, encode)
+      last = sample
     }
     return true
   }

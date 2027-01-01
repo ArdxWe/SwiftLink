@@ -329,13 +329,16 @@ impl Units {
 }
 
 #[cfg(test)]
-pub async fn synthetic_motion(track: Arc<TrackLocalStaticSample>) -> Result<()> {
+pub async fn synthetic_motion(
+    track: Arc<TrackLocalStaticSample>, w: u32, h: u32, mbps: u32,
+) -> Result<()> {
     // Pre-encode motion so the test measures transport and decoding, not the
     // speed of the machine generating the source. Never capture a real screen.
+    let target = format!("{mbps}M");
     let encoded = ffmpeg()?.args([
-        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60", "-frames:v", "121",
+        "-f", "lavfi", "-i", &format!("testsrc2=size={w}x{h}:rate=60"), "-frames:v", "121",
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-        "-g", "60", "-b:v", "16M", "-maxrate", "16M", "-bufsize", "4M",
+        "-g", "60", "-b:v", &target, "-maxrate", &target, "-bufsize", &format!("{}k", mbps * 250),
         "-x264-params", "aud=1:repeat-headers=1", "-f", "h264", "pipe:1",
     ]).output().await?;
     ensure!(encoded.status.success(), "Generating synthetic motion failed");
@@ -343,9 +346,9 @@ pub async fn synthetic_motion(track: Arc<TrackLocalStaticSample>) -> Result<()> 
     units.buf.extend_from_slice(&encoded.stdout);
     let pictures: Vec<_> = std::iter::from_fn(|| units.pop()).collect();
     ensure!(pictures.len() == 120, "Unexpected synthetic picture count");
-    let mbps = pictures.iter().map(|p| p.len()).sum::<usize>() as f64 * 8e-6 / 2.0;
-    println!("Synthetic H.264: {mbps:.2} Mbps");
-    ensure!(mbps > 14.0, "Insufficient test bitrate");
+    let actual = pictures.iter().map(|p| p.len()).sum::<usize>() as f64 * 8e-6 / 2.0;
+    println!("Synthetic H.264: {actual:.2} Mbps");
+    ensure!(actual >= 0.875 * f64::from(mbps), "Insufficient test bitrate");
     let duration = Duration::from_nanos(1_000_000_000 / 60);
     let start = tokio::time::Instant::now();
     for i in 0..420 {
@@ -722,7 +725,8 @@ async fn read_y4m_frame(
 // doesn't use durations, so release an intact frame on its RTP marker instead.
 const REORDER_WAIT: Duration = Duration::from_millis(45);
 const NACK_DELAY: Duration = Duration::from_millis(3);
-const MAX_REORDER: usize = 192;
+// At 100 Mbps, 45 ms of video can span ~470 packets plus a keyframe burst.
+const MAX_REORDER: usize = 640;
 
 #[derive(Default)]
 struct LiveVideo {
@@ -947,7 +951,9 @@ pub async fn display(
     };
     // Keep reading RTP (and recording TWCC arrival times) while FFmpeg's
     // input pipe is busy. Only cancel channel receives on reorder timeouts.
-    let (tx, mut rx) = mpsc::channel::<Packet>(256);
+    // Allow a short startup burst while FFmpeg initializes the decoder.
+    // At 100 Mbps the old 256-packet queue held only ~24 ms of video.
+    let (tx, mut rx) = mpsc::channel::<Packet>(1536);
     let ingest = async {
         loop {
             let (packet, _) = track.read_rtp().await?;
@@ -1063,6 +1069,24 @@ mod tests {
         stream.push(packet(65535, 10, false, &[0x7c, 5, 22]));
         assert!(stream.pop().unwrap().starts_with(&[0, 0, 0, 1, 0x65, 11, 22, 33, 44, 55]));
         assert!(stream.deadline().is_none());
+        assert_eq!(stream.missed, 0);
+        assert!(!stream.request_keyframe);
+    }
+
+    #[test]
+    fn high_rate_burst_allows_retransmission_before_deadline() {
+        let mut stream = LiveVideo::default();
+        stream.push(packet(1, 10, false, &[0x7c, 0x85, 11]));
+        for seq in 3..=470 {
+            stream.push(packet(seq, 10, false, &[0x7c, 5, 33]));
+        }
+        stream.push(packet(471, 10, true, &[0x7c, 0x45, 44]));
+        assert!(stream.pop().is_none());
+        stream.gap = Some(tokio::time::Instant::now() - NACK_DELAY);
+        assert_eq!(stream.missing(), [2]);
+        stream.push(packet(2, 10, false, &[0x7c, 5, 22]));
+        let picture = stream.pop().unwrap();
+        assert!(picture.starts_with(&[0, 0, 0, 1, 0x65, 11, 22, 33]));
         assert_eq!(stream.missed, 0);
         assert!(!stream.request_keyframe);
     }

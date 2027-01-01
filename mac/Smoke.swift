@@ -45,6 +45,13 @@ private final class Counter: NSObject, RTCVideoRenderer {
   }
   let relayBudget = CommandLine.arguments.contains("--relay-budget")
   let expectedBudget = mode.videoBudget(relay: relayBudget)
+  for (quality, cap) in [(Mode.hd, 6_000_000), (Mode.full, 50_000_000), (Mode.wide, 100_000_000)] {
+    for relay in [false, true] {
+      let limits = quality.videoBudget(relay: relay)
+      guard limits.ceiling == cap, limits.start > 0, limits.start < cap
+      else { throw LinkError("Unexpected bitrate limits for \(quality.rawValue)p") }
+    }
+  }
   guard host.activeMode == mode, host.budget == expectedBudget,
     host.budget.start <= host.budget.ceiling,
     host.pc.senders.first?.parameters.encodings.first?.maxBitrateBps?.intValue == host.budget.ceiling
@@ -65,6 +72,8 @@ private final class Counter: NSObject, RTCVideoRenderer {
   let answer = try b.seal(await viewer.local(), type: "answer")
   let sdp = try a.open(answer, type: "answer")
   try await host.remote(sdp)
+  guard host.pc.senders.first?.parameters.encodings.first?.maxBitrateBps?.intValue == expectedBudget.ceiling
+  else { throw LinkError("Video bitrate cap changed during negotiation") }
   guard try a.pin([offer, sdp]) == b.pin([sdp, offer]) else { throw LinkError("pin") }
   let counter = Counter()
   counter.probe = CommandLine.arguments.contains("--text-probe")
@@ -124,9 +133,11 @@ private final class Counter: NSObject, RTCVideoRenderer {
         let sample = counter.sample()
         motion.append(references.map { TextProbe.psnr(sample, $0) }.max() ?? 0)
       }
-      print(host.summary, viewer.summary, counter.snapshot().0)
+      print(host.summary, host.details, viewer.summary, counter.snapshot().0)
     }
   }
+  guard host.screen?.submittedFrames == mode.fps * 12, host.details.contains("Capture ")
+  else { throw LinkError("Missing capture statistics") }
   let (count, size) = counter.snapshot()
   guard count > baseline, received.count == 2,
     size == CGSize(width: mode.width, height: mode.rawValue)

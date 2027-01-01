@@ -41,14 +41,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "1080p60 throughput check, requires FFmpeg"]
+    #[ignore = "60 fps throughput check, requires FFmpeg"]
     async fn desktop_throughput() -> anyhow::Result<()> {
         loopback(true).await
     }
 
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "1080p60 via a local TURN server, requires FFmpeg"]
+    #[ignore = "60 fps via a local TURN server, requires FFmpeg"]
     async fn relay_throughput() -> anyhow::Result<()> {
         let _server = cross_test::local_turn().await?;
         let turn = || Some(pair::Turn {
@@ -102,19 +102,33 @@ mod tests {
     }
 
     async fn stream(a: peer::Peer, mut b: peer::Peer, load: bool) -> anyhow::Result<()> {
+        // High-rate profiles exercise the viewer without changing capture settings.
+        let (w, h, mbps) = if load {
+            match std::env::var("SWIFTLINK_TEST_MBPS").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("16") => (1920, 1080, 16),
+                Ok("50") => (1920, 1080, 50),
+                Ok("100") => (2560, 1440, 100),
+                _ => anyhow::bail!("SWIFTLINK_TEST_MBPS must be 16, 50 or 100"),
+            }
+        } else {
+            (640, 360, 0)
+        };
         let (ev, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let stats = ev.clone();
         let screen = a.screen.clone();
-        let send = tokio::spawn(async move {
+        let mut send = tokio::spawn(async move {
             if load {
-                video::synthetic_motion(screen).await
+                video::synthetic_motion(screen, w, h, mbps).await
             } else {
                 video::capture(screen, ev, false, false).await
             }
         });
-        let track = tokio::time::timeout(std::time::Duration::from_secs(6), b.remote.recv())
-            .await?
-            .unwrap();
+        let track = tokio::select! {
+            res = &mut send => { res??; anyhow::bail!("Video ended before the track opened") }
+            res = tokio::time::timeout(std::time::Duration::from_secs(12), b.remote.recv()) => {
+                res?.ok_or_else(|| anyhow::anyhow!("Video track closed"))?
+            }
+        };
         let (tx, mut frames) = tokio::sync::watch::channel(None);
         assert!(track.codec().capability.rtcp_feedback.iter().any(|f| f.typ == "nack"));
         let receive = tokio::spawn(video::display(track, tx, b.pc.clone(), stats));
@@ -128,11 +142,10 @@ mod tests {
         {
             let f = frames.borrow();
             let f = f.as_ref().unwrap();
-            let (w, h) = if load { (1920, 1080) } else { (640, 360) };
             assert_eq!((f.w, f.h, f.pixels.len()), (w, h, (w*h*3/2) as usize));
             if load {
                 let fps = 240.0 / start.elapsed().as_secs_f64();
-                println!("1080p loopback after warmup: {fps:.1} decoded fps");
+                println!("{h}p loopback after warmup: {fps:.1} decoded fps");
                 let mut peak = 0.0_f64;
                 while let Ok(event) = rx.try_recv() {
                     if let Event::VideoStats { mbps, received, decoded, missed } = event {
@@ -140,7 +153,7 @@ mod tests {
                         peak = peak.max(mbps);
                     }
                 }
-                assert!(peak > 14.0);
+                assert!(peak >= 0.875 * f64::from(mbps));
                 assert!(fps >= 58.0);
             }
         }
