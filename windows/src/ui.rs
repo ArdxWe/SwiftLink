@@ -585,11 +585,12 @@ impl App {
         if (steps > 0.0 && scale <= v.scale) || (steps < 0.0 && scale >= v.scale) {
             return;
         }
-        let (x, y) = anchor.unwrap_or((
-            (v.area.left + v.area.right) / 2,
-            (v.area.top + v.area.bottom) / 2,
-        ));
-        self.set_zoom(Zoom::Scale(scale), v.center_for(v.remote(x, y), x, y, scale));
+        let center = if let Some((x, y)) = anchor {
+            v.center_for(v.remote(x, y), x, y, scale)
+        } else {
+            self.center
+        };
+        self.set_zoom(Zoom::Scale(scale), center);
     }
     unsafe fn toggle_scale(&mut self) {
         let mode = if self.zoom == Zoom::Fit || (self.zoom == Zoom::Auto && self.view.scale < 1.0) {

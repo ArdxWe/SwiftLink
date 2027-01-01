@@ -13,6 +13,7 @@ pub struct View {
     pub area: RECT,
     pub source: RECT,
     pub scale: f64,
+    client: RECT,
     frame: (i32, i32),
 }
 
@@ -34,16 +35,45 @@ impl View {
             if scale == 1.0 && pixels > 1 {
                 pixels &= !1;
             }
-            let offset = origin + (space - pixels) / 2;
-            let extent = if scale == 1.0 {
+            let mut offset = origin + (space - pixels) / 2;
+            let mut extent = if scale == 1.0 {
                 pixels.max(2)
             } else if pixels < space || scale <= fit {
                 length
             } else {
                 (2 * (pixels as f64 / (2.0 * scale)).round() as i32).clamp(2, length)
             };
-            let start = (2 * ((focus * length as f64 - extent as f64 / 2.0) / 2.0).round() as i32)
+            let mut start = (2 * ((focus * length as f64 - extent as f64 / 2.0) / 2.0).round() as i32)
                 .clamp(0, length - extent);
+            // While the full frame still fits, honor the zoom anchor by moving
+            // the destination. Crop only if that placement would leave the client.
+            if extent == length && pixels < space {
+                let dest0 = offset - ((focus - 0.5) * pixels as f64).round() as i32;
+                let dest1 = dest0 + pixels;
+                if dest0 >= origin && dest1 <= origin + space {
+                    offset = dest0;
+                    start = 0;
+                } else {
+                    let vis0 = dest0.max(origin);
+                    let vis1 = dest1.min(origin + space);
+                    pixels = (vis1 - vis0).max(1);
+                    if scale == 1.0 && pixels > 1 {
+                        pixels &= !1;
+                    }
+                    offset = if scale == 1.0 && vis0 > origin { vis1 - pixels } else { vis0 };
+                    extent = if scale == 1.0 {
+                        pixels.max(2)
+                    } else {
+                        (2 * (pixels as f64 / (2.0 * scale)).round() as i32).clamp(2, length)
+                    };
+                    start = if scale == 1.0 {
+                        (offset - dest0).clamp(0, length - extent) & !1
+                    } else {
+                        (2 * (((vis0 - dest0) as f64 / scale) / 2.0).round() as i32)
+                            .clamp(0, length - extent)
+                    };
+                }
+            }
             (offset, offset + pixels, start, start + extent)
         };
         let (left, right, x0, x1) = axis(client.left, cw, w, center.0);
@@ -51,6 +81,7 @@ impl View {
         Self {
             area: RECT { left, top, right, bottom },
             source: RECT { left: x0, top: y0, right: x1, bottom: y1 },
+            client,
             frame: (w, h),
             scale,
         }
@@ -81,7 +112,7 @@ impl View {
 
     // Keep the selected point under the pointer when zooming or dragging.
     pub fn center_for(self, point: (f64, f64), x: i32, y: i32, scale: f64) -> (f64, f64) {
-        let a = self.area;
+        let a = self.client;
         let dx = x as f64 - (a.left + a.right) as f64 / 2.0;
         let dy = y as f64 - (a.top + a.bottom) as f64 / 2.0;
         (
@@ -135,5 +166,29 @@ mod tests {
         let small = view(Zoom::Scale(0.25), (0.5, 0.5));
         assert!(!small.contains(319, 232));
         assert_eq!(small.remote(320, 232), (0.0, 0.0));
+    }
+
+    #[test]
+    fn pointer_zoom_keeps_anchor_before_crop() {
+        let window = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let native = View::new(window, (2560, 1440), Zoom::Scale(1.0), (0.5, 0.5));
+        assert!(!native.clipped());
+        let point = native.remote(1000, 500);
+        let zoom = View::new(
+            window,
+            (2560, 1440),
+            Zoom::Scale(1.2),
+            native.center_for(point, 1000, 500, 1.2),
+        );
+        assert!(!zoom.clipped());
+        assert_eq!(zoom.remote(1000, 500), point);
+        let closer = View::new(
+            window,
+            (2560, 1440),
+            Zoom::Scale(1.44),
+            zoom.center_for(point, 1000, 500, 1.44),
+        );
+        let kept = closer.remote(1000, 500);
+        assert!((kept.0 - point.0).abs() < 1e-3 && (kept.1 - point.1).abs() < 1e-3);
     }
 }

@@ -762,7 +762,6 @@ impl LiveVideo {
         (0..end)
             .map(|i| first.wrapping_add(i))
             .filter(|seq| !self.waiting.contains_key(seq))
-            .take(32)
             .collect()
     }
 
@@ -1089,6 +1088,17 @@ mod tests {
         assert!(picture.starts_with(&[0, 0, 0, 1, 0x65, 11, 22, 33]));
         assert_eq!(stream.missed, 0);
         assert!(!stream.request_keyframe);
+    }
+
+    #[test]
+    fn nacks_every_missing_packet_in_the_reorder_window() {
+        let mut stream = LiveVideo::default();
+        stream.push(packet(1, 10, false, &[0x7c, 0x85, 11]));
+        stream.push(packet(42, 10, true, &[0x7c, 0x45, 44]));
+        assert!(stream.pop().is_none());
+        stream.gap = Some(tokio::time::Instant::now() - NACK_DELAY);
+        assert_eq!(stream.missing(), (2..42).collect::<Vec<_>>());
+        assert!(stream.missing().is_empty());
     }
 
     #[test]
