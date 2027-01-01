@@ -43,6 +43,13 @@ private final class Counter: NSObject, RTCVideoRenderer {
     host.close()
     viewer.close()
   }
+  let relayBudget = CommandLine.arguments.contains("--relay-budget")
+  let expectedBudget = mode.videoBudget(relay: relayBudget)
+  guard host.activeMode == mode, host.budget == expectedBudget,
+    host.budget.start <= host.budget.ceiling,
+    host.pc.senders.first?.parameters.encodings.first?.maxBitrateBps?.intValue == host.budget.ceiling
+  else { throw LinkError("Unexpected video sender budget") }
+  print("Video budget (bps)", host.budget)
   let a = try Pairing()
   let invite = try a.invitation(a.seal(await host.local(), type: "offer"))
   let b = try Pairing(invite: invite)

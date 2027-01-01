@@ -7,8 +7,15 @@ enum Mode: Int, CaseIterable {
   case full = 1080
   case wide = 1440
   var fps: Int { 60 }
-  var bitrate: Int { self == .hd ? 5_000_000 : self == .full ? 12_000_000 : 22_000_000 }
-  var startBitrate: Int { self == .hd ? 2_500_000 : self == .full ? 6_000_000 : 10_000_000 }
+  // Allow headroom for text and motion without forcing the network to carry
+  // the peak bitrate when the desktop is still or the link is congested.
+  func videoBudget(relay: Bool) -> (start: Int, ceiling: Int) {
+    switch self {
+    case .hd: return (3_000_000, 6_000_000)
+    case .full: return relay ? (10_000_000, 18_000_000) : (12_000_000, 20_000_000)
+    case .wide: return relay ? (14_000_000, 26_000_000) : (18_000_000, 32_000_000)
+    }
+  }
   var width: Int { rawValue * 16 / 9 }
 }
 final class Screen: NSObject, SCStreamOutput, SCStreamDelegate {

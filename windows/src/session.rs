@@ -180,7 +180,7 @@ async fn connected(
          Some(res)=tasks.join_next()=>{res??;bail!("Video stopped")}
          Some(track)=p.remote.recv(),if !host && started && !video_started=>{
            video_started=true;
-           tasks.spawn(video::display(track,frames.clone(),p.pc.clone()));
+           tasks.spawn(video::display(track,frames.clone(),p.pc.clone(),ev.clone()));
          }
          Some((moving,data))=p.incoming.recv()=>{
            count+=1;ensure!(count<700,"Input rate limit exceeded");

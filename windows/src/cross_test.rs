@@ -1,11 +1,18 @@
+#[cfg(target_os = "macos")]
 use crate::*;
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
+#[cfg(target_os = "macos")]
+use anyhow::{bail, ensure};
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
+use tokio::time::Duration;
+#[cfg(target_os = "macos")]
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::{mpsc, watch},
-    time::{Duration, timeout},
+    time::timeout,
 };
+#[cfg(target_os = "macos")]
 async fn one(host: bool) -> Result<()> {
     let mut relayed = false;
     let mut cmd = tokio::process::Command::new(std::env::var("MAC_PEER")?);
@@ -78,6 +85,7 @@ async fn one(host: bool) -> Result<()> {
     eprintln!("PASS Swift ↔ Rust pairing, matching PIN and H.264 video (Rust host={host})");
     Ok(())
 }
+#[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore]
 async fn cross_test() -> Result<()> {
@@ -95,7 +103,7 @@ async fn cross_test() -> Result<()> {
 }
 
 // Only runs in the ignored cross-platform test. Both listener and allocations stay on loopback.
-async fn local_turn() -> Result<webrtc::turn::server::Server> {
+pub(super) async fn local_turn() -> Result<webrtc::turn::server::Server> {
     use std::{net::SocketAddr, sync::Arc};
     use webrtc::{
         turn::{

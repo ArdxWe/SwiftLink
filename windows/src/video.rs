@@ -5,7 +5,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -326,6 +326,35 @@ impl Units {
         }
         None
     }
+}
+
+#[cfg(test)]
+pub async fn synthetic_motion(track: Arc<TrackLocalStaticSample>) -> Result<()> {
+    // Pre-encode motion so the test measures transport and decoding, not the
+    // speed of the machine generating the source. Never capture a real screen.
+    let encoded = ffmpeg()?.args([
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60", "-frames:v", "121",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-g", "60", "-b:v", "16M", "-maxrate", "16M", "-bufsize", "4M",
+        "-x264-params", "aud=1:repeat-headers=1", "-f", "h264", "pipe:1",
+    ]).output().await?;
+    ensure!(encoded.status.success(), "Generating synthetic motion failed");
+    let mut units = Units::default();
+    units.buf.extend_from_slice(&encoded.stdout);
+    let pictures: Vec<_> = std::iter::from_fn(|| units.pop()).collect();
+    ensure!(pictures.len() == 120, "Unexpected synthetic picture count");
+    let mbps = pictures.iter().map(|p| p.len()).sum::<usize>() as f64 * 8e-6 / 2.0;
+    println!("Synthetic H.264: {mbps:.2} Mbps");
+    ensure!(mbps > 14.0, "Insufficient test bitrate");
+    let duration = Duration::from_nanos(1_000_000_000 / 60);
+    let start = tokio::time::Instant::now();
+    for i in 0..420 {
+        tokio::time::sleep_until(start + duration * i).await;
+        track.write_sample(&Sample {
+            data: pictures[i as usize % pictures.len()].clone(), duration, ..Default::default()
+        }).await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,13 +720,17 @@ async fn read_y4m_frame(
 
 // SampleBuilder needs the next timestamp to compute duration. The live viewer
 // doesn't use durations, so release an intact frame on its RTP marker instead.
-const REORDER_WAIT: Duration = Duration::from_millis(35);
+const REORDER_WAIT: Duration = Duration::from_millis(45);
+const NACK_DELAY: Duration = Duration::from_millis(3);
+const MAX_REORDER: usize = 192;
 
 #[derive(Default)]
 struct LiveVideo {
     next: Option<u16>,
     waiting: std::collections::HashMap<u16, Packet>,
     gap: Option<tokio::time::Instant>,
+    nack_sent: bool,
+    missed: u64,
     timestamp: Option<u32>,
     fragments: Vec<Bytes>,
     size: usize,
@@ -706,6 +739,29 @@ struct LiveVideo {
 }
 
 impl LiveVideo {
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.gap.map(|start| start + if self.nack_sent { REORDER_WAIT } else { NACK_DELAY })
+    }
+
+    fn missing(&mut self) -> Vec<u16> {
+        let (Some(since), Some(first)) = (self.gap, self.next) else {
+            return Vec::new();
+        };
+        if self.nack_sent || since.elapsed() < NACK_DELAY {
+            return Vec::new();
+        }
+        self.nack_sent = true;
+        let end = self.waiting.keys().map(|n| n.wrapping_sub(first)).max().unwrap_or(0);
+        if end as usize > MAX_REORDER || since.elapsed() >= REORDER_WAIT {
+            return Vec::new();
+        }
+        (0..end)
+            .map(|i| first.wrapping_add(i))
+            .filter(|seq| !self.waiting.contains_key(seq))
+            .take(32)
+            .collect()
+    }
+
     fn push(&mut self, packet: Packet) {
         let seq = packet.header.sequence_number;
         let next = *self.next.get_or_insert(seq);
@@ -719,15 +775,22 @@ impl LiveVideo {
             let mut seq = self.next?;
             if !self.waiting.contains_key(&seq) {
                 let since = self.gap.get_or_insert_with(tokio::time::Instant::now);
-                if self.waiting.len() < 128 && since.elapsed() < REORDER_WAIT {
+                if self.waiting.len() < MAX_REORDER && since.elapsed() < REORDER_WAIT {
                     return None;
                 }
-                seq = *self.waiting.keys().min_by_key(|n| n.wrapping_sub(seq))?;
+                let resume = *self.waiting.keys().min_by_key(|n| n.wrapping_sub(seq))?;
+                self.missed += u64::from(resume.wrapping_sub(seq));
+                seq = resume;
                 self.damaged = true;
                 self.request_keyframe = true;
             }
-            self.gap = None;
             let packet = self.waiting.remove(&seq)?;
+            // A single deadline covers the whole burst, even with multiple
+            // holes. Do not add a full jitter window for every missing packet.
+            if self.waiting.is_empty() {
+                self.gap = None;
+                self.nack_sent = false;
+            }
             self.next = Some(seq.wrapping_add(1));
             if packet.payload.is_empty() {
                 continue;
@@ -801,6 +864,7 @@ pub async fn display(
     track: Arc<TrackRemote>,
     frames: tokio::sync::watch::Sender<Option<Arc<Frame>>>,
     pc: Arc<webrtc::peer_connection::RTCPeerConnection>,
+    events: mpsc::UnboundedSender<Event>,
 ) -> Result<()> {
     let mut cmd = ffmpeg()?;
     cmd.args([
@@ -843,6 +907,7 @@ pub async fn display(
     let mut output = BufReader::with_capacity(256 * 1024, proc.stdout.take().unwrap());
     let matrix = Arc::new(AtomicBool::new(false));
     let decode_matrix = matrix.clone();
+    let decoded = AtomicU64::new(0);
     let decode = async {
         let (w, h, full_range) =
             tokio::time::timeout(Duration::from_secs(12), read_y4m_header(&mut output))
@@ -875,27 +940,56 @@ pub async fn display(
             pool[index] = Some(frame.clone());
             index = (index + 1) % pool.len();
             frames.send_replace(Some(frame));
+            decoded.fetch_add(1, Ordering::Relaxed);
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    // Keep reading RTP (and recording TWCC arrival times) while FFmpeg's
+    // input pipe is busy. Only cancel channel receives on reorder timeouts.
+    let (tx, mut rx) = mpsc::channel::<Packet>(256);
+    let ingest = async {
+        loop {
+            let (packet, _) = track.read_rtp().await?;
+            tx.send(packet).await.context("Video receiver closed")?;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
     let feed = async {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{
+            TransportLayerNack, nack_pairs_from_sequence_numbers,
+        };
+        let can_nack = track.codec().capability.rtcp_feedback.iter()
+            .any(|f| f.typ == "nack" && f.parameter.is_empty());
         let mut builder = LiveVideo::default();
         let mut last = tokio::time::Instant::now() - Duration::from_secs(1);
+        let mut interval = tokio::time::Instant::now();
+        let (mut bytes, mut pictures) = (0usize, 0u64);
         loop {
-            if let Some(since) = builder.gap {
-                let until = since + REORDER_WAIT;
-                if let Ok(packet) = tokio::time::timeout_at(until, track.read_rtp()).await {
-                    builder.push(packet?.0);
-                }
+            let packet = if let Some(until) = builder.deadline() {
+                tokio::time::timeout_at(until, rx.recv()).await.ok().flatten()
             } else {
-                builder.push(track.read_rtp().await?.0);
+                rx.recv().await
+            };
+            if let Some(packet) = packet {
+                bytes += packet.payload.len();
+                builder.push(packet);
             }
             while let Some(data) = builder.pop() {
+                pictures += 1;
                 if let Some(bt709) = annexb_bt709(&data) {
                     matrix.store(bt709, Ordering::Relaxed);
                 }
                 input.write_all(&data).await?;
+            }
+            let missing = builder.missing();
+            if can_nack && !missing.is_empty() {
+                let _ = pc.write_rtcp(&[Box::new(TransportLayerNack {
+                    sender_ssrc: 0,
+                    media_ssrc: track.ssrc(),
+                    nacks: nack_pairs_from_sequence_numbers(&missing),
+                })]).await;
             }
             if builder.request_keyframe && last.elapsed() > Duration::from_millis(200) {
                 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -906,11 +1000,22 @@ pub async fn display(
                 last = tokio::time::Instant::now();
                 builder.request_keyframe = false;
             }
+            let dt = interval.elapsed().as_secs_f64();
+            if dt >= 1.0 {
+                let _ = events.send(Event::VideoStats {
+                    mbps: bytes as f64 * 8e-6 / dt,
+                    received: pictures as f64 / dt,
+                    decoded: decoded.swap(0, Ordering::Relaxed) as f64 / dt,
+                    missed: std::mem::take(&mut builder.missed),
+                });
+                interval = tokio::time::Instant::now();
+                (bytes, pictures) = (0, 0);
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {r=decode=>r,r=feed=>r}
+    tokio::select! {r=ingest=>r,r=decode=>r,r=feed=>r}
 }
 
 #[cfg(test)]
@@ -939,6 +1044,41 @@ mod tests {
         stream.push(packet(0, 1, true, &[0x7c, 0x45, 33]));
         assert!(stream.pop().is_none());
         assert!(!stream.request_keyframe);
+    }
+
+    #[test]
+    fn nacks_only_missing_packets_and_recovers_before_deadline() {
+        let mut stream = LiveVideo::default();
+        stream.push(packet(65534, 10, false, &[0x7c, 0x85, 11]));
+        stream.push(packet(0, 10, false, &[0x7c, 5, 33]));
+        stream.push(packet(2, 10, true, &[0x7c, 0x45, 55]));
+        assert!(stream.pop().is_none());
+        let started = stream.gap.unwrap();
+        assert_eq!(stream.deadline(), Some(started + NACK_DELAY));
+        stream.gap = Some(tokio::time::Instant::now() - NACK_DELAY);
+        assert_eq!(stream.missing(), [65535, 1]);
+        assert!(stream.missing().is_empty());
+        assert_eq!(stream.deadline(), Some(stream.gap.unwrap() + REORDER_WAIT));
+        stream.push(packet(1, 10, false, &[0x7c, 5, 44]));
+        stream.push(packet(65535, 10, false, &[0x7c, 5, 22]));
+        assert!(stream.pop().unwrap().starts_with(&[0, 0, 0, 1, 0x65, 11, 22, 33, 44, 55]));
+        assert!(stream.deadline().is_none());
+        assert_eq!(stream.missed, 0);
+        assert!(!stream.request_keyframe);
+    }
+
+    #[test]
+    fn burst_loss_uses_one_deadline() {
+        let mut stream = LiveVideo::default();
+        for seq in [1, 3, 5, 7] {
+            stream.push(packet(seq, 10, seq == 7, &[0x65, 1, 2]));
+        }
+        stream.push(packet(8, 20, true, &[0x65, 3, 4]));
+        assert!(stream.pop().is_none());
+        stream.gap = Some(tokio::time::Instant::now() - REORDER_WAIT);
+        assert!(stream.pop().unwrap().starts_with(&[0, 0, 0, 1, 0x65, 3, 4]));
+        assert_eq!(stream.missed, 3);
+        assert!(stream.request_keyframe);
     }
 
     #[test]

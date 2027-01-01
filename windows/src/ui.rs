@@ -1,6 +1,7 @@
 // Window ownership stays on the message thread. Workers exchange only plain data.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{Action, Event, pair::Cloud, render::Renderer, session, video::Frame};
+use crate::zoom::{View, Zoom};
 use serde_json::json;
 use std::{
     cell::RefCell,
@@ -48,7 +49,7 @@ struct App {
     hwnd: HWND,
     edit: HWND,
     video: HWND,
-    buttons: [HWND; 5],
+    buttons: [HWND; 8],
     font: HFONT,
     brand_icon: HICON,
     rt: tokio::runtime::Runtime,
@@ -57,14 +58,17 @@ struct App {
     note: String,
     code: String,
     codec: String,
+    video_stats: String,
     route: &'static str,
     control: bool,
     focused: bool,
-    upscale: bool,
+    zoom: Zoom,
+    center: (f64, f64),
+    pan: Option<(f64, f64)>,
     seq: u64,
     last_move: Option<Instant>,
     pending_move: Option<(f64, f64)>,
-    area: RECT,
+    view: View,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
     renderer: Option<Renderer>,
     software: bool,
@@ -199,14 +203,17 @@ impl App {
             note: "Ready".into(),
             code: String::new(),
             codec: String::new(),
+            video_stats: String::new(),
             route: "Direct UDP",
             control: false,
             focused: false,
-            upscale: false,
+            zoom: Zoom::Auto,
+            center: (0.5, 0.5),
+            pan: None,
             seq: 0,
             last_move: None,
             pending_move: None,
-            area: RECT::default(),
+            view: View::default(),
             windowed: None,
             renderer: None,
             software: false,
@@ -244,8 +251,10 @@ impl App {
             }
             Page::View => {
                 if self.windowed.is_none() {
-                    self.button(1, if self.upscale { "Use 1:1" } else { "Fit window" },
-                                bounds(w - 406, 9, 120, 34));
+                    self.button(6, "−", bounds(w - 548, 9, 38, 34));
+                    self.button(7, "+", bounds(w - 446, 9, 38, 34));
+                    self.button(8, "1:1", bounds(w - 398, 9, 46, 34));
+                    self.button(1, "Fit", bounds(w - 344, 9, 58, 34));
                     self.button(4, "Full screen (F11)", bounds(w - 276, 9, 150, 34));
                     self.button(5, "Disconnect", bounds(w - 114, 9, 100, 34));
                 }
@@ -295,24 +304,43 @@ impl App {
             if self.windowed.is_some() {
                 return;
             }
+            let percent = if self.last.is_some() {
+                format!("{:.0}%", self.view.scale * 100.0)
+            } else {
+                "—".into()
+            };
+            text(dc, bounds(w - 510, 0, 64, 51), &percent, 15, WHITE, true, true);
             let size = self
                 .last
                 .as_ref()
                 .map_or_else(String::new, |f| format!("{}×{}   ·   ", f.w, f.h));
+            let status = if self.pan.is_some() {
+                "Panning"
+            } else if self.focused {
+                "Controlling   ·   Esc to release"
+            } else if self.control {
+                "Click to control"
+            } else {
+                "View only"
+            };
+            let info = if w < 955 {
+                status.to_string()
+            } else if w < 1320 {
+                format!("{status}{}", self.video_stats)
+            } else {
+                let hint = if w < 1550 {
+                    ""
+                } else if self.view.clipped() {
+                    "   ·   Ctrl + drag to pan"
+                } else {
+                    "   ·   Ctrl + wheel to zoom"
+                };
+                format!("{}   ·   {size}{status}{}{hint}", self.route, self.video_stats)
+            };
             text(
                 dc,
-                bounds(20, 0, w - 435, 51),
-                &format!(
-                    "{}   ·   {size}{}",
-                    self.route,
-                    if self.focused {
-                        "Controlling   ·   Esc to release"
-                    } else if self.control {
-                        "Click to control"
-                    } else {
-                        "View only"
-                    }
-                ),
+                bounds(20, 0, w - 582, 51),
+                &info,
                 15,
                 WHITE,
                 false,
@@ -478,6 +506,12 @@ impl App {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(self.hwnd, &mut ps);
         let r = rect(self.hwnd);
+        if self.page == Page::View && ps.rcPaint.bottom <= 52 && self.last.is_some() {
+            // Updating counters should never allocate or clear a desktop-sized bitmap.
+            self.draw(dc, r);
+            EndPaint(self.hwnd, &ps);
+            return;
+        }
         let mem = CreateCompatibleDC(dc);
         let bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
         let old = SelectObject(mem, bmp);
@@ -488,11 +522,35 @@ impl App {
         DeleteDC(mem);
         EndPaint(self.hwnd, &ps);
     }
-    unsafe fn toggle_scale(&mut self) {
-        self.upscale = !self.upscale;
-        SetFocus(self.hwnd);
-        self.layout();
+    unsafe fn set_zoom(&mut self, zoom: Zoom, center: (f64, f64)) {
+        self.zoom = zoom;
+        self.center = center;
+        self.position_video();
+        self.repaint();
         self.present();
+    }
+    unsafe fn zoom_by(&mut self, steps: f64, anchor: Option<(i32, i32)>) {
+        let v = self.view;
+        if self.last.is_none() || v.scale <= 0.0 || self.pan.is_some() {
+            return;
+        }
+        let scale = (v.scale * 1.2_f64.powf(steps)).clamp(0.1, 4.0);
+        if (steps > 0.0 && scale <= v.scale) || (steps < 0.0 && scale >= v.scale) {
+            return;
+        }
+        let (x, y) = anchor.unwrap_or((
+            (v.area.left + v.area.right) / 2,
+            (v.area.top + v.area.bottom) / 2,
+        ));
+        self.set_zoom(Zoom::Scale(scale), v.center_for(v.remote(x, y), x, y, scale));
+    }
+    unsafe fn toggle_scale(&mut self) {
+        let mode = if self.zoom == Zoom::Fit || (self.zoom == Zoom::Auto && self.view.scale < 1.0) {
+            Zoom::Scale(1.0)
+        } else {
+            Zoom::Fit
+        };
+        self.set_zoom(mode, (0.5, 0.5));
     }
     unsafe fn leave_fullscreen(&mut self) {
         if let Some((style, placement)) = self.windowed.take() {
@@ -574,7 +632,11 @@ impl App {
         self.software = false;
         self.bgra.clear();
         self.last = None;
+        self.view = View::default();
+        self.zoom = Zoom::Auto;
+        self.center = (0.5, 0.5);
         self.codec.clear();
+        self.video_stats.clear();
         self.code.clear();
         self.note = "Disconnected".into();
         ReleaseCapture();
@@ -647,7 +709,15 @@ impl App {
             return Ok(());
         }
         match (self.page, id) {
-            (Page::View, 1) => self.toggle_scale(),
+            (Page::View, 1 | 6..=8) => {
+                SetFocus(self.hwnd);
+                match id {
+                    1 => self.set_zoom(Zoom::Fit, (0.5, 0.5)),
+                    6 => self.zoom_by(-1.0, None),
+                    7 => self.zoom_by(1.0, None),
+                    _ => self.set_zoom(Zoom::Scale(1.0), (0.5, 0.5)),
+                }
+            }
             (Page::View, 4) => self.toggle_fullscreen(),
             (Page::Home, 2 | 3) => self.start(id == 3)?,
             (Page::Verify(true), 2 | 3) | (Page::Share, 4) => {
@@ -695,6 +765,16 @@ impl App {
                     self.control = enabled;
                     self.focused = false;
                 }
+                Event::VideoStats { mbps, received, decoded, missed } => {
+                    self.video_stats = format!(
+                        "   ·   {mbps:.1} Mbps   ·   {received:.0} in / {decoded:.0} decoded fps   ·   {missed} lost"
+                    );
+                    if self.page == Page::View && self.windowed.is_none() {
+                        let bar = bounds(0, 0, rect(self.hwnd).right, 52);
+                        InvalidateRect(self.hwnd, &bar, 0);
+                    }
+                    continue;
+                }
                 Event::Codec(codec) => {
                     self.codec = format!("{}   ·   H.264   ·   {codec}", self.route)
                 }
@@ -732,9 +812,13 @@ impl App {
             if r.right < 1 || r.bottom <= bar {
                 return;
             }
-            let (w, h) = video_size(r.right, r.bottom - bar, f.w, f.h, self.upscale);
-            self.area = bounds((r.right - w) / 2, (r.bottom + bar - h) / 2, w, h);
-            place(self.video, self.area);
+            let client = bounds(0, bar, r.right, r.bottom - bar);
+            let previous = self.view.area;
+            self.view = View::new(client, (f.w, f.h), self.zoom, self.center);
+            let area = self.view.area;
+            if EqualRect(&previous, &area) == 0 || IsWindowVisible(self.video) == 0 {
+                place(self.video, area);
+            }
         }
     }
     unsafe fn present(&mut self) {
@@ -759,7 +843,7 @@ impl App {
             if self
                 .renderer
                 .as_mut()
-                .is_some_and(|r| r.show(f, viewport).is_ok())
+                .is_some_and(|r| r.show(f, viewport, self.view.source).is_ok())
             {
                 return;
             }
@@ -781,16 +865,17 @@ impl App {
         };
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, null_mut());
+        let s = self.view.source;
         StretchDIBits(
             dc,
             0,
             0,
             r.right,
             r.bottom,
-            0,
-            0,
-            f.w as _,
-            f.h as _,
+            s.left,
+            s.top,
+            s.right - s.left,
+            s.bottom - s.top,
             self.bgra.as_ptr().cast(),
             &info,
             DIB_RGB_COLORS,
@@ -810,7 +895,7 @@ impl App {
         self.pending_move = None;
         self.last_move = None;
         KillTimer(self.hwnd, TIMER_MOVE);
-        if self.focused {
+        if self.pan.take().is_some() || self.focused {
             self.focused = false;
             if GetCapture() == self.hwnd {
                 ReleaseCapture();
@@ -819,9 +904,12 @@ impl App {
         }
     }
     unsafe fn release(&mut self) {
-        if self.focused {
+        let controlling = self.focused;
+        if controlling || self.pan.is_some() {
             self.restore_pointer();
-            self.input(false, json!({"kind":"reset"}));
+            if controlling {
+                self.input(false, json!({"kind":"reset"}));
+            }
             self.repaint();
         }
     }
@@ -836,11 +924,20 @@ impl App {
         }
     }
     unsafe fn mouse(&mut self, msg: u32, w: usize, l: isize) {
-        if !self.control || self.last.is_none() {
+        if self.last.is_none() {
             return;
         }
+        const MK_CONTROL: usize = 0x0008;
+        let ctrl = w & MK_CONTROL != 0;
+        let (x, y) = ((l as i16) as i32, ((l >> 16) as i16) as i32);
         if msg == WM_MOUSEWHEEL {
-            if self.focused {
+            if ctrl {
+                // Wheel events carry screen coordinates, unlike button events.
+                let mut point = POINT { x, y };
+                if ScreenToClient(self.hwnd, &mut point) != 0 && self.view.contains(point.x, point.y) {
+                    self.zoom_by((w >> 16) as i16 as f64 / 120.0, Some((point.x, point.y)));
+                }
+            } else if self.control && self.focused && self.pan.is_none() {
                 self.flush_pending_move();
                 self.input(
                     false,
@@ -849,10 +946,39 @@ impl App {
             }
             return;
         }
-        let r = self.area;
-        let (x, y) = ((l as i16) as i32, ((l >> 16) as i16) as i32);
+        let inside = self.view.contains(x, y);
+        // Local gestures work in view-only mode, too. Consume the complete
+        // gesture even if Ctrl is released before the mouse button.
+        if let Some(point) = self.pan {
+            if msg == WM_LBUTTONUP {
+                self.pan = None;
+                ReleaseCapture();
+                SetCursor(if self.focused && inside { null_mut() } else { LoadCursorW(null_mut(), IDC_ARROW) });
+                self.repaint();
+            } else if msg == WM_MOUSEMOVE {
+                self.center = self.view.center_for(point, x, y, self.view.scale);
+                let previous = self.view.source;
+                self.position_video();
+                if EqualRect(&previous, &self.view.source) == 0 {
+                    self.present();
+                }
+            }
+            return;
+        }
+        if msg == WM_LBUTTONDOWN && ctrl && inside && self.view.clipped() && GetCapture() != self.hwnd {
+            self.pending_move = None;
+            KillTimer(self.hwnd, TIMER_MOVE);
+            SetFocus(self.hwnd);
+            SetCapture(self.hwnd);
+            self.pan = Some(self.view.remote(x, y));
+            SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+            self.repaint();
+            return;
+        }
+        if !self.control {
+            return;
+        }
         let down = matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN);
-        let inside = in_video(r, x, y);
         if down && inside {
             SetFocus(self.hwnd);
             SetCapture(self.hwnd);
@@ -869,9 +995,7 @@ impl App {
             return;
         }
         let moving = msg == WM_MOUSEMOVE;
-        let norm = |z: i32, n: i32| (z as f64 / n.max(1) as f64).clamp(0., 1.);
-        let nx = norm(x - r.left, r.right - r.left);
-        let ny = norm(y - r.top, r.bottom - r.top);
+        let (nx, ny) = self.view.remote(x, y);
         if moving {
             let now = Instant::now();
             if self
@@ -921,29 +1045,16 @@ unsafe fn label(h: HWND) -> String {
     let n = GetWindowTextW(h, buf.as_mut_ptr(), 160);
     String::from_utf16_lossy(&buf[..n as usize])
 }
-fn in_video(r: RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-fn video_size(width: i32, height: i32, source_w: u32, source_h: u32, upscale: bool) -> (i32, i32) {
-    if !upscale && width >= source_w as i32 && height >= source_h as i32 {
-        return (source_w as i32, source_h as i32);
-    }
-    let scale = (width as f64 / source_w as f64).min(height as f64 / source_h as f64);
-    (
-        ((source_w as f64 * scale).round() as i32).max(1),
-        ((source_h as f64 * scale).round() as i32).max(1),
-    )
-}
-
 #[test]
 fn video_fits_both_axes() {
-    let fit_video = |w, h, sw, sh| video_size(w, h, sw, sh, true);
-    assert_eq!(video_size(3840, 2160, 2560, 1440, false), (2560, 1440));
-    assert_eq!(video_size(3840, 2160, 2560, 1440, true), (3840, 2160));
-    assert_eq!(video_size(960, 600, 2560, 1440, false), (960, 540));
-    let area = bounds(640, 360, 2560, 1440);
-    assert!(in_video(area, 640, 360) && in_video(area, 3199, 1799));
-    assert!(!in_video(area, 639, 360) && !in_video(area, 3200, 1800));
+    let fit_video = |w, h, sw, sh| {
+        let a = View::new(bounds(0, 0, w, h), (sw, sh), Zoom::Fit, (0.5, 0.5)).area;
+        (a.right - a.left, a.bottom - a.top)
+    };
+    assert_eq!(fit_video(3840, 2160, 2560, 1440), (3840, 2160));
+    let large = View::new(bounds(0, 0, 3840, 2160), (2560, 1440), Zoom::Auto, (0.5, 0.5));
+    assert!(large.contains(640, 360) && large.contains(3199, 1799));
+    assert!(!large.contains(639, 360) && !large.contains(3200, 1800));
     assert_eq!(fit_video(1920, 1080, 1920, 1080), (1920, 1080));
     assert_eq!(fit_video(2560, 1440, 2560, 1440), (2560, 1440));
     assert_eq!(fit_video(3440, 1440, 2560, 1440), (2560, 1440));
@@ -1016,12 +1127,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
     if msg == WM_DRAWITEM {
         let item = &*(l as *const DRAWITEMSTRUCT);
         if item.CtlType == ODT_BUTTON {
-            let white = item.CtlID == 1 || item.CtlID == 5;
+            let tool = item.CtlID == 1 || (6..=8).contains(&item.CtlID);
+            let white = tool || item.CtlID == 5;
             fill(
                 item.hDC,
                 item.rcItem,
                 if white {
-                    if item.CtlID == 5 && item.rcItem.right <= 100 {
+                    if tool || (item.CtlID == 5 && item.rcItem.right <= 100) {
                         0x201910
                     } else {
                         BG
@@ -1032,7 +1144,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             );
             let color = if item.CtlID == 5 {
                 RED
-            } else if item.CtlID == 1 {
+            } else if tool {
                 WHITE
             } else {
                 BLUE
@@ -1052,7 +1164,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 item.rcItem,
                 &label(item.hwndItem),
                 15,
-                if item.CtlID == 1 { INK } else { WHITE },
+                if tool { INK } else { WHITE },
                 true,
                 true,
             );
@@ -1064,9 +1176,9 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             let Ok(slot) = cell.try_borrow() else { return false };
             let Some(a) = slot.as_ref() else { return false };
             let mut point = POINT::default();
-            a.page == Page::View && a.control && a.focused
+            a.page == Page::View && a.control && a.focused && a.pan.is_none()
                 && GetCursorPos(&mut point) != 0 && ScreenToClient(hwnd, &mut point) != 0
-                && in_video(a.area, point.x, point.y)
+                && a.view.contains(point.x, point.y)
         });
         if hide {
             SetCursor(null_mut());
@@ -1102,7 +1214,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             WM_TIMER if w == TIMER_MOVE => a.flush_pending_move(),
             WM_TIMER | FRAME_READY | EVENT_READY => a.tick(),
-            WM_COMMAND if (1..=5).contains(&(w & 65535)) && w >> 16 == 0 => {
+            WM_COMMAND if (1..=a.buttons.len()).contains(&(w & 65535)) && w >> 16 == 0 => {
                 if let Err(e) = a.act(w & 65535) {
                     a.note = e.to_string();
                     a.repaint();

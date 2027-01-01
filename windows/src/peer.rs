@@ -4,7 +4,8 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{Notify, mpsc};
 use webrtc::{
     api::{
-        APIBuilder, interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+        APIBuilder, interceptor_registry::{configure_rtcp_reports, register_default_interceptors},
+        media_engine::MediaEngine,
         setting_engine::SettingEngine,
     },
     data_channel::{
@@ -87,7 +88,25 @@ impl Peer {
                 RTPCodecType::Video,
             )?;
         }
-        let registry = register_default_interceptors(Registry::new(), &mut m)?;
+        let registry = if host {
+            register_default_interceptors(Registry::new(), &mut m)?
+        } else {
+            // This client only receives video. LiveVideo requests retransmission
+            // while a picture is still useful, instead of the 100 ms NACK timer.
+            // codec() above already advertises NACK, PLI and transport-cc.
+            m.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: webrtc::sdp::extmap::TRANSPORT_CC_URI.to_owned(),
+                },
+                RTPCodecType::Video,
+                None,
+            )?;
+            let mut registry = configure_rtcp_reports(Registry::new());
+            let feedback = webrtc::interceptor::twcc::receiver::Receiver::builder()
+                .with_interval(Duration::from_millis(50));
+            registry.add(Box::new(feedback));
+            registry
+        };
         let mut settings = SettingEngine::default();
         settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
         settings.set_include_loopback_candidate(!public);
@@ -198,7 +217,10 @@ impl Peer {
             let sender = t.sender().await;
             tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
         } else {
-            pc.on_track(Box::new(move |track, _, _| {
+            pc.on_track(Box::new(move |track, receiver, _| {
+                // Reading sender reports drives the RTCP interceptor that
+                // fills in the LSR/DLSR fields used for round-trip estimates.
+                tokio::spawn(async move { while receiver.read_rtcp().await.is_ok() {} });
                 let _ = video.try_send(track);
                 Box::pin(async {})
             }));

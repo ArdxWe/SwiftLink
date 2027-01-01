@@ -12,6 +12,7 @@ enum Event {
     Verify(String, bool),
     Sharing(bool),
     Watching(bool),
+    VideoStats { mbps: f64, received: f64, decoded: f64, missed: u64 },
     Codec(&'static str),
     Done(String),
 }
@@ -24,6 +25,8 @@ mod input;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod zoom;
+#[cfg(windows)]
 fn main() {
     ui::run()
 }
@@ -34,8 +37,37 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn direct() -> anyhow::Result<()> {
+        loopback(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "1080p60 throughput check, requires FFmpeg"]
+    async fn desktop_throughput() -> anyhow::Result<()> {
+        loopback(true).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "1080p60 via a local TURN server, requires FFmpeg"]
+    async fn relay_throughput() -> anyhow::Result<()> {
+        let _server = cross_test::local_turn().await?;
+        let turn = || Some(pair::Turn {
+            provider: None,
+            endpoint: None,
+            username: "local".into(),
+            credential: "loopback-only".into(),
+        });
+        let a = peer::Peer::build(true, false, turn()).await?;
+        let b = peer::Peer::build(false, false, turn()).await?;
+        b.set_remote(false, a.local(true).await?).await?;
+        a.set_remote(true, b.local(false).await?).await?;
+        tokio::try_join!(a.opened(), b.opened())?;
+        stream(a, b, true).await
+    }
+
+    async fn loopback(load: bool) -> anyhow::Result<()> {
         let mut a = peer::Peer::new(true, false).await?;
-        let mut b = peer::Peer::new(false, false).await?;
+        let b = peer::Peer::new(false, false).await?;
         let mut p = pair::Pair::new()?;
         let offer = a.local(true).await?;
         let (q, incoming) = pair::Pair::accept(&p.invite(&offer)?)?;
@@ -66,20 +98,51 @@ mod tests {
             )
             .is_err()
         );
-        let (ev, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let send = tokio::spawn(video::capture(a.screen.clone(), ev, false, false));
+        stream(a, b, load).await
+    }
+
+    async fn stream(a: peer::Peer, mut b: peer::Peer, load: bool) -> anyhow::Result<()> {
+        let (ev, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stats = ev.clone();
+        let screen = a.screen.clone();
+        let send = tokio::spawn(async move {
+            if load {
+                video::synthetic_motion(screen).await
+            } else {
+                video::capture(screen, ev, false, false).await
+            }
+        });
         let track = tokio::time::timeout(std::time::Duration::from_secs(6), b.remote.recv())
             .await?
             .unwrap();
         let (tx, mut frames) = tokio::sync::watch::channel(None);
-        let receive = tokio::spawn(video::display(track, tx, b.pc.clone()));
-        for _ in 0..12 {
+        assert!(track.codec().capability.rtcp_feedback.iter().any(|f| f.typ == "nack"));
+        let receive = tokio::spawn(video::display(track, tx, b.pc.clone(), stats));
+        let mut start = tokio::time::Instant::now();
+        for i in 0..if load { 301 } else { 12 } {
             tokio::time::timeout(std::time::Duration::from_secs(5), frames.changed()).await??;
+            if i == 60 {
+                start = tokio::time::Instant::now();
+            }
         }
         {
             let f = frames.borrow();
             let f = f.as_ref().unwrap();
-            assert_eq!((f.w, f.h, f.pixels.len()), (640, 360, 640 * 360 * 3 / 2));
+            let (w, h) = if load { (1920, 1080) } else { (640, 360) };
+            assert_eq!((f.w, f.h, f.pixels.len()), (w, h, (w*h*3/2) as usize));
+            if load {
+                let fps = 240.0 / start.elapsed().as_secs_f64();
+                println!("1080p loopback after warmup: {fps:.1} decoded fps");
+                let mut peak = 0.0_f64;
+                while let Ok(event) = rx.try_recv() {
+                    if let Event::VideoStats { mbps, received, decoded, missed } = event {
+                        println!("RTP {mbps:.1} Mbps, complete {received:.1}, decoded {decoded:.1}, missed {missed}");
+                        peak = peak.max(mbps);
+                    }
+                }
+                assert!(peak > 14.0);
+                assert!(fps >= 58.0);
+            }
         }
         send.abort();
         receive.abort();
@@ -88,7 +151,7 @@ mod tests {
         Ok(())
     }
 }
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod cross_test;
 #[cfg(windows)]
 mod render;

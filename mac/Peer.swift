@@ -20,18 +20,8 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }()
   let relay: Bool
   let host: Bool
-  private let mode: Mode
-  #if SWIFTLINK_X264
-  // Honor the host's selection. A 1440p viewer should not have to enlarge 1080p text.
-  var activeMode: Mode { mode }
-  private var limitRelay: Bool {
-    relay || (CommandLine.arguments.contains("--smoke") && CommandLine.arguments.contains("--relay-budget"))
-  }
-  private var maxBitrate: Int { limitRelay ? min(activeMode.bitrate, 16_000_000) : activeMode.bitrate }
-  #else
-  var activeMode: Mode { relay && mode == .wide ? .full : mode }
-  private var maxBitrate: Int { relay ? min(activeMode.bitrate, 8_000_000) : activeMode.bitrate }
-  #endif
+  let activeMode: Mode
+  let budget: (start: Int, ceiling: Int)
   private var previousBytes = 0
   private var sessionBytes = 0
   let pc: RTCPeerConnection
@@ -49,7 +39,10 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   init(host: Bool, mode: Mode, stun: String = "", turn: TurnCredential? = nil) throws {
     relay = turn != nil
     self.host = host
-    self.mode = mode
+    activeMode = mode
+    let simulateRelay = CommandLine.arguments.contains("--smoke")
+      && CommandLine.arguments.contains("--relay-budget")
+    budget = mode.videoBudget(relay: turn != nil || simulateRelay)
     let config = RTCConfiguration()
     config.sdpSemantics = .unifiedPlan
     config.bundlePolicy = .maxBundle
@@ -106,7 +99,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
       options.direction = .sendOnly
       let encoding = RTCRtpEncodingParameters()
       encoding.minBitrateBps = NSNumber(value: 500_000)
-      encoding.maxBitrateBps = NSNumber(value: maxBitrate)
+      encoding.maxBitrateBps = NSNumber(value: budget.ceiling)
       encoding.maxFramerate = NSNumber(value: activeMode.fps)
       encoding.bitratePriority = 2.0
       encoding.networkPriority = .high
@@ -178,15 +171,10 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
   }
   private func applyBitrate() {
     guard host else { return }
-    #if SWIFTLINK_X264
-    let start = limitRelay ? min(activeMode.startBitrate, 8_000_000) : activeMode.startBitrate
-    #else
-    let start = relay ? min(activeMode.startBitrate, 5_000_000) : activeMode.startBitrate
-    #endif
     _ = pc.setBweMinBitrateBps(
       NSNumber(value: 500_000),
-      currentBitrateBps: NSNumber(value: start),
-      maxBitrateBps: NSNumber(value: maxBitrate))
+      currentBitrateBps: NSNumber(value: budget.start),
+      maxBitrateBps: NSNumber(value: budget.ceiling))
   }
   func send(_ data: Data, move: Bool = false) {
     let dc = move ? motion : channel
@@ -218,6 +206,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
     let transports = all.values.filter { $0.type == "transport" }
     guard !transports.isEmpty else { return false }
     var rtt = 0.0
+    var available: Double?
     var total = 0
     for t in transports {
       guard let id = t.values["selectedCandidatePairId"] as? String, let pair = all[id] else {
@@ -236,6 +225,7 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
         }
       }
       rtt = ((pair.values["currentRoundTripTime"] as? NSNumber)?.doubleValue ?? 0) * 1000
+      available = (pair.values["availableOutgoingBitrate"] as? NSNumber)?.doubleValue
     }
     let increment = total >= previousBytes ? total - previousBytes : total
     sessionBytes += increment
@@ -266,6 +256,13 @@ private final class Messages: NSObject, RTCDataChannelDelegate {
           if count > 0, encode > last.encode {
             parts.append(String(format: "%.1f ms/frame", 1000 * (encode - last.encode) / count))
           }
+          if let available, available > 0 {
+            parts.append(String(format: "Bandwidth estimate %.1f Mbps", available * 1e-6))
+          }
+          if num("targetBitrate") > 0 {
+            parts.append(String(format: "Target %.1f Mbps", num("targetBitrate") * 1e-6))
+          }
+          parts.append(String(format: "Cap %.1f Mbps", Double(budget.ceiling) * 1e-6))
           if let reason = stats.values["qualityLimitationReason"] as? String {
             parts.append("Limiter: " + reason)
           }

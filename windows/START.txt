@@ -4,7 +4,7 @@ SwiftLink  ·  Windows x64  ·  0.3.3
 2. Both peers should run Windows 0.3.3+ or macOS 0.8.4+. No account or manual setup required.
 3. Pairing requires internet access and an accurate system clock.
 4. On the host, click "Generate Code". On the controller, enter the 6-digit code within 3 minutes and click "Join". Verify the PIN matches on both screens, then approve "View Only" or "Allow Control" on the host. Disconnect immediately if the PIN does not match.
-5. The viewer shows the stream at its original pixel size when it fits, or scales it down to keep the entire desktop visible. Press F10 to toggle enlargement to fit the window. Press F11 to switch between full screen and windowed mode.
+5. Zoom with the − and + buttons or Ctrl + mouse wheel (10% to 400%). When the image extends past the window, hold Ctrl and drag with the left mouse button to pan. Fit shows the whole desktop. 1:1 shows original pixels. F10 switches between them. F11 toggles full screen. Zoom and pan also work in view-only mode.
 6. Click the remote view to control it. The local pointer hides over the video so only the remote cursor is visible. Press Esc to release control and restore the local pointer. Click "Disconnect" (or Ctrl+Shift+F12) to end.
 
 Requirements: Windows 10/11 x64 (updated GPU drivers recommended). Hosting requires a single display and local approval. Direct UDP is preferred; if direct connection fails and relay is enabled on the server, SwiftLink falls back to TURN relay automatically (UDP 3478, 1-hour ephemeral credentials). Audio, file transfer, LAN pairing, unattended access, and elevated/UAC windows are not supported.

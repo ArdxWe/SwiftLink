@@ -72,11 +72,25 @@ fewer frames.
 
 ### Text clarity
 
-On Windows, use **F11** to toggle full screen. For a 1:1 view, select the
-Windows display's native resolution on the Mac before generating the code.
-The Apple Silicon x264 build honors 1440p over TURN with a 16 Mbps ceiling.
-Choose 1080p on slower connections. The standard Mac build still limits
-relay sessions to 1080p.
+On Windows, press **F11** for full screen and **F10** to switch between fit
+and 1:1. Ctrl + wheel zooms at the pointer. Ctrl + drag pans the zoomed view.
+Choose the capture resolution on the Mac before generating the code.
+Both Mac builds now honor the 1440p capture setting over TURN. The encoder
+and WebRTC can still reduce the actual rate as conditions change.
+
+| Mac capture | Direct start / ceiling | TURN start / ceiling |
+| --- | --- | --- |
+| 720p | 3 / 6 Mbps | 3 / 6 Mbps |
+| 1080p | 12 / 20 Mbps | 10 / 18 Mbps |
+| 1440p | 18 / 32 Mbps | 14 / 26 Mbps |
+
+During continuous motion, compare the Mac's source and encoded fps with the
+Windows viewer's complete incoming and decoded fps. Hover over the Mac stats
+to see the encoder target, bandwidth estimate and limitation reason when
+available. The Windows toolbar measures RTP payload rate, including resends,
+and counts missing sequence numbers remaining after the reorder deadline.
+Static screens can use much less bandwidth. A larger zoom cannot restore
+source detail lost during capture or encoding.
 
 Run the performance build with `--smoke --2k --text-probe --relay-budget --require-60`
 to compare a scrolling and stopped text region against its decoded luma plane.
