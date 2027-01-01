@@ -74,6 +74,12 @@ fewer frames.
 
 On Windows, press **F11** for full screen and **F10** to switch between fit
 and 1:1. Ctrl + wheel zooms at the pointer. Ctrl + drag pans the zoomed view.
+Click the video to forward keystrokes directly to the remote input method.
+Esc or switching windows restores the Windows input method. With an updated
+Mac host, the viewer draws one arrow at the input position once the host
+confirms its cursor is excluded from capture. **F8** switches between that
+arrow and the captured cursor, which follows the host's cursor shape.
+Older hosts continue to use the captured cursor.
 Choose the capture resolution on the Mac before generating the code.
 Both Mac builds now honor the 1440p capture setting over TURN. The encoder
 and WebRTC can still reduce the actual rate as conditions change.

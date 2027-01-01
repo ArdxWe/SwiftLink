@@ -114,24 +114,69 @@ pub async fn run(
     let _ = timeout(Duration::from_secs(2), cloud.close()).await;
     result
 }
-// When the network stalls, keep only the newest position between reliable
-// events. Never skip a button transition or move a drag across its release.
-async fn next_action(rx: &mut mpsc::Receiver<Action>, saved: &mut Option<Action>) -> Option<Action> {
-    if saved.is_some() {
-        return saved.take();
+// Preserve pending input across select! cancellation. The first movement
+// goes immediately, then keep only the latest position per 2 ms interval.
+// A click, key or scroll flushes the preceding position without delay.
+#[derive(Default)]
+struct InputQueue {
+    motion: Option<Bytes>,
+    reliable: Option<Action>,
+    next_move: Option<Instant>,
+}
+impl InputQueue {
+    fn take_motion(&mut self) -> Option<Action> {
+        let data = self.motion.take()?;
+        self.next_move = Some(Instant::now() + Duration::from_millis(2));
+        Some(Action::Input(true, data))
     }
-    let mut action = rx.recv().await?;
-    while matches!(action, Action::Input(true, _)) {
-        match rx.try_recv() {
-            Ok(next @ Action::Input(true, _)) => action = next,
-            Ok(next) => {
-                *saved = Some(next);
-                break;
-            }
-            Err(_) => break,
+    async fn next(&mut self, rx: &mut mpsc::Receiver<Action>) -> Option<Action> {
+        if self.reliable.is_some() {
+            return self.reliable.take();
         }
+        for _ in 0..64 {
+            let next = if self.motion.is_none() {
+                rx.recv().await
+            } else if let Ok(action) = rx.try_recv() {
+                Some(action)
+            } else if let Some(at) = self.next_move.filter(|at| *at > Instant::now()) {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(at) => return self.take_motion(),
+                    action = rx.recv() => action,
+                }
+            } else {
+                return self.take_motion();
+            };
+            match next {
+                Some(Action::Input(true, data)) => self.motion = Some(data),
+                other if self.motion.is_some() => {
+                    self.reliable = other;
+                    return self.take_motion();
+                }
+                other => return other,
+            }
+        }
+        self.take_motion()
     }
-    Some(action)
+}
+
+#[tokio::test]
+async fn cancelled_poll_keeps_last_motion_and_flushes_before_key() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut inputs = InputQueue::default();
+    inputs.next_move = Some(Instant::now() + Duration::from_secs(5));
+    tx.send(Action::Input(true, "old".into())).await.unwrap();
+    assert!(timeout(Duration::from_millis(5), inputs.next(&mut rx)).await.is_err());
+    assert_eq!(inputs.motion.as_deref(), Some(&b"old"[..]));
+    tx.send(Action::Input(true, "new".into())).await.unwrap();
+    tx.send(Action::Input(false, "key".into())).await.unwrap();
+    for (moving, expected) in [(true, "new"), (false, "key")] {
+        let Some(Action::Input(m, data)) = inputs.next(&mut rx).await else { panic!() };
+        assert_eq!((m, data), (moving, Bytes::from_static(expected.as_bytes())));
+    }
+    tx.send(Action::Input(true, "tail".into())).await.unwrap();
+    let last = timeout(Duration::from_millis(100), inputs.next(&mut rx)).await.unwrap();
+    assert!(matches!(last, Some(Action::Input(true, data)) if data == "tail"));
 }
 
 #[tokio::test]
@@ -140,9 +185,9 @@ async fn drag_preserves_button_order() {
     for (moving, value) in [(false, "down"), (true, "old"), (true, "new"), (false, "up"), (true, "after")] {
         tx.try_send(Action::Input(moving, value.into())).unwrap();
     }
-    let mut saved = None;
+    let mut inputs = InputQueue::default();
     for expected in ["down", "new", "up", "after"] {
-        let Some(Action::Input(_, data)) = next_action(&mut rx, &mut saved).await else {
+        let Some(Action::Input(_, data)) = inputs.next(&mut rx).await else {
             panic!("missing input");
         };
         assert_eq!(data, expected);
@@ -168,7 +213,7 @@ async fn connected(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut deadline = Instant::now() + Duration::from_secs(180);
     let mut count = 0;
-    let mut saved = None;
+    let mut inputs = InputQueue::default();
     loop {
         tokio::select! {
          _=timer.tick()=>{
@@ -190,9 +235,15 @@ async fn connected(
            }else if !host && !moving && (data==b"view"[..]||data==b"control"[..]){
                if !started{deadline=Instant::now()+Duration::from_secs(12);}
                started=true;grant.control=data==b"control"[..];ev.send(Event::Watching(grant.control))?;
+           }else if !host && !moving && started && grant.control {
+               match &data[..] {
+                   b"cursor-v1:local" => ev.send(Event::ViewerCursor(true))?,
+                   b"cursor-v1:video" => ev.send(Event::ViewerCursor(false))?,
+                   _ => {}
+               }
            }
          }
-         act=next_action(rx, &mut saved)=>match act{
+         act=inputs.next(rx)=>match act{
            None=>return Ok(()),
            Some(Action::Allow(enabled)) if host=>{
                if !started{

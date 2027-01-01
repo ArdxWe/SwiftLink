@@ -7,20 +7,17 @@ use std::{
     cell::RefCell,
     ptr::{null, null_mut},
     sync::Arc,
-    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*},
-    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::*, HiDpi::*, Input::{Ime::{HIMC, ImmAssociateContext}, KeyboardAndMouse::*}, WindowsAndMessaging::*},
 };
 const FRAME_READY: u32 = WM_APP + 1;
 const EVENT_READY: u32 = WM_APP + 2;
 const TIMER_TICK: usize = 1;
-const TIMER_MOVE: usize = 2;
-const MOVE_INTERVAL: Duration = Duration::from_millis(4);
 const BLUE: u32 = 0xeb6325;
 const INK: u32 = 0x261c17;
 const MUTED: u32 = 0x7c726b;
@@ -39,6 +36,56 @@ enum Page {
     Share,
     View,
 }
+// Raw key events must reach the host IME first. Detach only the viewer
+// window's input context, leaving the code field and all other apps alone.
+#[derive(Default)]
+struct RemoteKeyboard(Option<HIMC>);
+impl RemoteKeyboard {
+    unsafe fn capture(&mut self, window: HWND) {
+        if self.0.is_none() {
+            self.0 = Some(ImmAssociateContext(window, null_mut()));
+        }
+    }
+
+    unsafe fn release(&mut self, window: HWND) {
+        if let Some(previous) = self.0.take() {
+            ImmAssociateContext(window, previous);
+        }
+    }
+}
+
+#[test]
+fn viewer_ime_is_detached_and_restored_without_affecting_edit_fields() {
+    use windows_sys::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+    unsafe {
+        let make = || CreateWindowExW(
+            0, wide("EDIT").as_ptr(), null(), WS_POPUP, 0, 0, 64, 32,
+            null_mut(), null_mut(), GetModuleHandleW(null()), null(),
+        );
+        let viewer = make();
+        let edit = make();
+        assert!(!viewer.is_null() && !edit.is_null());
+        let context = |h| {
+            let ctx = ImmGetContext(h);
+            if !ctx.is_null() { ImmReleaseContext(h, ctx); }
+            ctx
+        };
+        let before = context(viewer);
+        let other = context(edit);
+        let mut ime = RemoteKeyboard::default();
+        for _ in 0..2 {
+            ime.capture(viewer);
+            ime.capture(viewer);
+            assert!(context(viewer).is_null());
+            assert_eq!(context(edit), other);
+            ime.release(viewer);
+            assert_eq!(context(viewer), before);
+        }
+        DestroyWindow(edit);
+        DestroyWindow(viewer);
+    }
+}
+
 struct Link {
     events: mpsc::UnboundedReceiver<Event>,
     actions: mpsc::Sender<Action>,
@@ -66,8 +113,8 @@ struct App {
     center: (f64, f64),
     pan: Option<(f64, f64)>,
     seq: u64,
-    last_move: Option<Instant>,
-    pending_move: Option<(f64, f64)>,
+    ime: RemoteKeyboard,
+    pointer: crate::pointer::Pointer,
     view: View,
     windowed: Option<(isize, WINDOWPLACEMENT)>,
     renderer: Option<Renderer>,
@@ -211,8 +258,8 @@ impl App {
             center: (0.5, 0.5),
             pan: None,
             seq: 0,
-            last_move: None,
-            pending_move: None,
+            ime: RemoteKeyboard::default(),
+            pointer: crate::pointer::Pointer::new(),
             view: View::default(),
             windowed: None,
             renderer: None,
@@ -625,9 +672,6 @@ impl App {
         self.focused = false;
         self.control = false;
         self.seq = 0;
-        self.last_move = None;
-        self.pending_move = None;
-        KillTimer(self.hwnd, TIMER_MOVE);
         self.renderer = None;
         self.software = false;
         self.bgra.clear();
@@ -765,6 +809,13 @@ impl App {
                     self.control = enabled;
                     self.focused = false;
                 }
+                Event::ViewerCursor(active) => {
+                    self.pointer.acknowledged = active && self.control && self.focused;
+                    if self.pointer_over_video() {
+                        SetCursor(self.pointer.cursor());
+                    }
+                    continue;
+                }
                 Event::VideoStats { mbps, received, decoded, missed } => {
                     self.video_stats = format!(
                         "   ·   {mbps:.1} Mbps   ·   {received:.0} in / {decoded:.0} decoded fps   ·   {missed} lost"
@@ -884,17 +935,28 @@ impl App {
         ReleaseDC(self.video, dc);
     }
     unsafe fn input(&mut self, moving: bool, value: serde_json::Value) {
+        self.send_input(moving, value.to_string().into());
+    }
+    unsafe fn send_input(&mut self, moving: bool, data: bytes::Bytes) {
         if let Some(l) = &self.link {
-            let msg = Action::Input(moving, value.to_string().into());
+            let msg = Action::Input(moving, data);
             if l.actions.try_send(msg).is_err() && !moving {
                 self.stop();
             }
         }
     }
+    unsafe fn pointer_over_video(&self) -> bool {
+        let mut point = POINT::default();
+        self.page == Page::View && self.control && self.focused && self.pan.is_none()
+            && GetCursorPos(&mut point) != 0 && ScreenToClient(self.hwnd, &mut point) != 0
+            && self.view.contains(point.x, point.y)
+    }
+    unsafe fn request_cursor(&mut self) {
+        self.send_input(false, bytes::Bytes::from_static(self.pointer.request(self.focused)));
+    }
     unsafe fn restore_pointer(&mut self) {
-        self.pending_move = None;
-        self.last_move = None;
-        KillTimer(self.hwnd, TIMER_MOVE);
+        self.ime.release(self.hwnd);
+        self.pointer.acknowledged = false;
         if self.pan.take().is_some() || self.focused {
             self.focused = false;
             if GetCapture() == self.hwnd {
@@ -909,18 +971,9 @@ impl App {
             self.restore_pointer();
             if controlling {
                 self.input(false, json!({"kind":"reset"}));
+                self.request_cursor();
             }
             self.repaint();
-        }
-    }
-    unsafe fn flush_pending_move(&mut self) {
-        KillTimer(self.hwnd, TIMER_MOVE);
-        if let Some((x, y)) = self.pending_move.take() {
-            if self.control && self.focused {
-                self.seq += 1;
-                self.last_move = Some(Instant::now());
-                self.input(true, json!({"kind":"move","x":x,"y":y,"seq":self.seq}));
-            }
         }
     }
     unsafe fn mouse(&mut self, msg: u32, w: usize, l: isize) {
@@ -938,7 +991,6 @@ impl App {
                     self.zoom_by((w >> 16) as i16 as f64 / 120.0, Some((point.x, point.y)));
                 }
             } else if self.control && self.focused && self.pan.is_none() {
-                self.flush_pending_move();
                 self.input(
                     false,
                     json!({"kind":"scroll","delta":((w>>16) as i16).signum()}),
@@ -953,7 +1005,7 @@ impl App {
             if msg == WM_LBUTTONUP {
                 self.pan = None;
                 ReleaseCapture();
-                SetCursor(if self.focused && inside { null_mut() } else { LoadCursorW(null_mut(), IDC_ARROW) });
+                SetCursor(if self.focused && inside { self.pointer.cursor() } else { LoadCursorW(null_mut(), IDC_ARROW) });
                 self.repaint();
             } else if msg == WM_MOUSEMOVE {
                 self.center = self.view.center_for(point, x, y, self.view.scale);
@@ -966,8 +1018,6 @@ impl App {
             return;
         }
         if msg == WM_LBUTTONDOWN && ctrl && inside && self.view.clipped() && GetCapture() != self.hwnd {
-            self.pending_move = None;
-            KillTimer(self.hwnd, TIMER_MOVE);
             SetFocus(self.hwnd);
             SetCapture(self.hwnd);
             self.pan = Some(self.view.remote(x, y));
@@ -983,13 +1033,15 @@ impl App {
             SetFocus(self.hwnd);
             SetCapture(self.hwnd);
             if !self.focused {
+                self.ime.capture(self.hwnd);
                 self.focused = true;
+                self.request_cursor();
                 self.repaint();
             }
         }
         // During a drag Windows skips WM_SETCURSOR while we own capture.
         if self.focused && GetCapture() == self.hwnd {
-            SetCursor(if inside { null_mut() } else { LoadCursorW(null_mut(), IDC_ARROW) });
+            SetCursor(if inside { self.pointer.cursor() } else { LoadCursorW(null_mut(), IDC_ARROW) });
         }
         if !self.focused || (!inside && GetCapture() != self.hwnd) {
             return;
@@ -997,32 +1049,12 @@ impl App {
         let moving = msg == WM_MOUSEMOVE;
         let (nx, ny) = self.view.remote(x, y);
         if moving {
-            let now = Instant::now();
-            if self
-                .last_move
-                .is_none_or(|prev| now.duration_since(prev) >= MOVE_INTERVAL)
-            {
-                self.pending_move = None;
-                KillTimer(self.hwnd, TIMER_MOVE);
-                self.last_move = Some(now);
-                self.seq += 1;
-                self.input(true, json!({"kind":"move","x":nx,"y":ny,"seq":self.seq}));
-            } else {
-                let schedule = self.pending_move.is_none();
-                self.pending_move = Some((nx, ny));
-                if schedule {
-                    SetTimer(
-                        self.hwnd,
-                        TIMER_MOVE,
-                        MOVE_INTERVAL.as_millis() as u32,
-                        None,
-                    );
-                }
-            }
+            // The network task coalesces motion. Never wait for a low-priority
+            // WM_TIMER to deliver the last pixels of a drag.
+            self.seq += 1;
+            self.input(true, json!({"kind":"move","x":nx,"y":ny,"seq":self.seq}));
             return;
         }
-        self.pending_move = None;
-        KillTimer(self.hwnd, TIMER_MOVE);
         let button = match msg {
             WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
             WM_MBUTTONDOWN | WM_MBUTTONUP => 1,
@@ -1030,8 +1062,6 @@ impl App {
         };
         if !down {
             ReleaseCapture();
-        } else {
-            self.last_move = None;
         }
         self.seq += 1;
         self.input(
@@ -1172,16 +1202,13 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
         }
     }
     if msg == WM_SETCURSOR && l as u16 == HTCLIENT as u16 {
-        let hide = APP.with(|cell| {
-            let Ok(slot) = cell.try_borrow() else { return false };
-            let Some(a) = slot.as_ref() else { return false };
-            let mut point = POINT::default();
-            a.page == Page::View && a.control && a.focused && a.pan.is_none()
-                && GetCursorPos(&mut point) != 0 && ScreenToClient(hwnd, &mut point) != 0
-                && a.view.contains(point.x, point.y)
+        let cursor = APP.with(|cell| {
+            let slot = cell.try_borrow().ok()?;
+            let a = slot.as_ref()?;
+            a.pointer_over_video().then(|| a.pointer.cursor())
         });
-        if hide {
-            SetCursor(null_mut());
+        if let Some(cursor) = cursor {
+            SetCursor(cursor);
             return 1;
         }
     }
@@ -1212,7 +1239,6 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                     a.present();
                 }
             }
-            WM_TIMER if w == TIMER_MOVE => a.flush_pending_move(),
             WM_TIMER | FRAME_READY | EVENT_READY => a.tick(),
             WM_COMMAND if (1..=a.buttons.len()).contains(&(w & 65535)) && w >> 16 == 0 => {
                 if let Err(e) = a.act(w & 65535) {
@@ -1236,6 +1262,12 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 if a.page == Page::View =>
             {
                 a.mouse(msg, w, l)
+            }
+            WM_KEYDOWN if a.focused && w == VK_F8 as usize => {
+                if l & (1 << 30) == 0 {
+                    a.pointer.enabled = !a.pointer.enabled;
+                    a.request_cursor();
+                }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN if a.page == Page::View && w == VK_F10 as usize => {
                 if l & (1 << 30) == 0 {
@@ -1262,7 +1294,6 @@ unsafe extern "system" fn wnd(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRE
                 } else if let Some(code) = key(w, l) {
                     let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                     if !down || l & (1 << 30) == 0 {
-                        a.flush_pending_move();
                         a.input(false, json!({"kind":"key","code":code,"down":down}));
                     }
                 }

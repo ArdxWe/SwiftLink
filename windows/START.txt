@@ -5,7 +5,8 @@ SwiftLink  ·  Windows x64  ·  0.3.3
 3. Pairing requires internet access and an accurate system clock.
 4. On the host, click "Generate Code". On the controller, enter the 6-digit code within 3 minutes and click "Join". Verify the PIN matches on both screens, then approve "View Only" or "Allow Control" on the host. Disconnect immediately if the PIN does not match.
 5. Zoom with the − and + buttons or Ctrl + mouse wheel (10% to 400%). When the image extends past the window, hold Ctrl and drag with the left mouse button to pan. Fit shows the whole desktop. 1:1 shows original pixels. F10 switches between them. F11 toggles full screen. Zoom and pan also work in view-only mode.
-6. Click the remote view to control it. The local pointer hides over the video so only the remote cursor is visible. Press Esc to release control and restore the local pointer. Click "Disconnect" (or Ctrl+Shift+F12) to end.
+6. Click the video to control it. Choose the typing language on the remote computer. The Windows viewer pauses its own IME while forwarding keys. Press Esc to release control and restore local typing. Click "Disconnect" (or Ctrl+Shift+F12) to end.
+7. Updated Mac hosts let the viewer draw one responsive arrow over the video. Press F8 while controlling to switch to the captured cursor for text and resize shapes. Older hosts keep the captured cursor.
 
 Requirements: Windows 10/11 x64 (updated GPU drivers recommended). Hosting requires a single display and local approval. Direct UDP is preferred; if direct connection fails and relay is enabled on the server, SwiftLink falls back to TURN relay automatically (UDP 3478, 1-hour ephemeral credentials). Audio, file transfer, LAN pairing, unattended access, and elevated/UAC windows are not supported.
 

@@ -12,6 +12,7 @@ enum Event {
     Verify(String, bool),
     Sharing(bool),
     Watching(bool),
+    ViewerCursor(bool),
     VideoStats { mbps: f64, received: f64, decoded: f64, missed: u64 },
     Codec(&'static str),
     Done(String),
@@ -24,6 +25,8 @@ enum Action {
 mod input;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod pointer;
 #[cfg(windows)]
 mod zoom;
 #[cfg(windows)]
